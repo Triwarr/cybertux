@@ -30,6 +30,16 @@ jobs:
         run: cargo test --release --locked
       - name: Build
         run: cargo build --release --locked
+      - name: Self-test against local FTP, WebDAV and S3 servers
+        run: |
+          pip install pyftpdlib wsgidav cheroot "moto[server]"
+          python3 packaging/ci/test_servers.py "$RUNNER_TEMP/srv" &
+          sleep 10
+          curl -sf -X PUT http://127.0.0.1:5000/cbtest
+          B=target/release/cybertux
+          $B --selftest "ftp://ftpuser@127.0.0.1:2121" 'Ftp!pass'
+          $B --selftest "http://davuser@127.0.0.1:8080/" 'Dav!pass'
+          $B --selftest "s3://cbtest" SK user=AK endpoint=http://127.0.0.1:5000 region=us-east-1
       - name: Package tar.gz
         run: OUT=CyberTux-linux-x86_64.tar.gz packaging/linux/package-tarball.sh target/release/cybertux
       - name: Package AppImage
@@ -63,7 +73,22 @@ jobs:
         run: |
           $env:PATH = "C:\Program Files\NASM;$env:PATH"
           cargo build --release --locked
-          .\target\release\cybertux.exe --version
+      - name: Self-test against local FTP, WebDAV and S3 servers
+        run: |
+          pip install pyftpdlib wsgidav cheroot "moto[server]"
+          Start-Process python -ArgumentList "packaging\ci\test_servers.py", "$env:RUNNER_TEMP\srv" -NoNewWindow
+          Start-Sleep -Seconds 15
+          Invoke-WebRequest -Method Put -Uri http://127.0.0.1:5000/cbtest | Out-Null
+          # The release .exe is a windowed program: wait for it explicitly and check its exit code.
+          function Run-CyberTux([string[]]$a) {
+            $p = Start-Process -FilePath target\release\cybertux.exe -ArgumentList $a -Wait -PassThru -NoNewWindow -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+            Get-Content out.txt, err.txt
+            if ($p.ExitCode -ne 0) { throw "cybertux $a failed with exit code $($p.ExitCode)" }
+          }
+          Run-CyberTux @("--version")
+          Run-CyberTux @("--selftest", "ftp://ftpuser@127.0.0.1:2121", "Ftp!pass")
+          Run-CyberTux @("--selftest", "http://davuser@127.0.0.1:8080/", "Dav!pass")
+          Run-CyberTux @("--selftest", "s3://cbtest", "SK", "user=AK", "endpoint=http://127.0.0.1:5000", "region=us-east-1")
       - name: Package portable zip
         run: |
           New-Item -ItemType Directory -Force dist\CyberTux | Out-Null
@@ -100,4 +125,5 @@ jobs:
         with:
           name: CyberTux ${{ github.ref_name }}
           body_path: packaging/RELEASE_NOTES.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: out/*
