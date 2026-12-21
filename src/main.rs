@@ -1,0 +1,92 @@
+mod app;
+mod cloud;
+mod dnd;
+mod edgetest;
+mod ftp;
+mod icon;
+mod icons;
+mod model;
+mod remote;
+mod selftest;
+mod sftp;
+mod store;
+mod transfers;
+mod webdav;
+
+fn main() -> eframe::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(4)
+        .build()
+        .expect("tokio runtime");
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a == "--edgetest").unwrap_or(false) {
+        let url = args.get(2).cloned().unwrap_or_default();
+        let secret = args.get(3).cloned().filter(|s| !s.is_empty());
+        let dir = args.get(4).cloned().unwrap_or_default();
+        match rt.block_on(edgetest::run(&url, secret, &dir)) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("EDGETEST FAILED: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.get(1).map(|a| a == "--selftest").unwrap_or(false) {
+        let url = args.get(2).cloned().unwrap_or_default();
+        let secret = args.get(3).cloned().filter(|s| !s.is_empty());
+        let extra: Vec<(String, String)> = args.iter().skip(4).filter_map(|a| a.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
+        match rt.block_on(selftest::run(&url, secret, &extra)) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("SELFTEST FAILED: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("CyberTux")
+            .with_app_id("io.cybertux.CyberTux")
+            .with_inner_size([1000.0, 640.0])
+            .with_min_inner_size([640.0, 400.0])
+            .with_icon(std::sync::Arc::new(icon::icon_data())),
+        // winit 0.30 has no file drag-and-drop on native Wayland, so run through
+        // XWayland, where dropping from Nemo/Dolphin/Nautilus works everywhere.
+        // Native Wayland is used when there's no XWayland (no DISPLAY), or with CYBERTUX_WAYLAND=1.
+        event_loop_builder: if std::env::var_os("CYBERTUX_WAYLAND").is_some() || std::env::var_os("DISPLAY").is_none() {
+            None
+        } else {
+            Some(Box::new(|b| {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                b.with_x11();
+            }))
+        },
+        ..Default::default()
+    };
+    let handle = rt.handle().clone();
+    let res = eframe::run_native(
+        "CyberTux",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::CyberTuxApp::new(cc, handle)))),
+    );
+    // The main window is gone: end the process now. Don't wait for background work
+    // (open connections, file dialogs, worker threads) that could keep it alive
+    // with no window left to close it.
+    app::dbg_log("event loop finished");
+    // The window is gone. Let stopped transfers finish deleting their partial files.
+    let t0 = std::time::Instant::now();
+    while transfers::RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0 && t0.elapsed() < std::time::Duration::from_secs(3) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    app::dbg_log("transfers cleaned up");
+    rt.shutdown_timeout(std::time::Duration::from_millis(300));
+    app::dbg_log("exiting");
+    if let Err(e) = res {
+        eprintln!("CyberTux: {e}");
+        std::process::exit(1);
+    }
+    std::process::exit(0)
+}

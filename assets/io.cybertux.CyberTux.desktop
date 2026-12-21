@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=CyberTux
+GenericName=File Transfer Client
+Comment=Browse and transfer files over SFTP, FTP, FTPS, WebDAV, S3, Azure, Google Cloud Storage and Backblaze B2
+Exec=cybertux
+Icon=cybertux
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+Keywords=sftp;ftp;ftps;webdav;s3;ssh;cloud;upload;download;
+StartupWMClass=io.cybertux.CyberTux
