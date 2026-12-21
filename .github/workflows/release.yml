@@ -104,6 +104,27 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DSourceExe=..\..\target\release\cybertux.exe" packaging\windows\cybertux.iss
+      - name: Test installer and portable zip
+        run: |
+          function Run-Exe([string]$exe, [string[]]$a) {
+            $p = Start-Process -FilePath $exe -ArgumentList $a -Wait -PassThru -NoNewWindow -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+            Get-Content out.txt, err.txt
+            if ($p.ExitCode -ne 0) { throw "$exe $a failed with exit code $($p.ExitCode)" }
+          }
+          # Portable zip: unpack and run.
+          Expand-Archive dist\CyberTux-Windows-Portable.zip -DestinationPath $env:RUNNER_TEMP\portable
+          Run-Exe "$env:RUNNER_TEMP\portable\CyberTux\CyberTux.exe" @("--version")
+          # Installer: silent per-user install, run the installed program, uninstall again.
+          $setup = Start-Process dist\CyberTux-Setup.exe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/NORESTART" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "installer failed: $($setup.ExitCode)" }
+          $dir = "$env:LOCALAPPDATA\Programs\CyberTux"
+          Get-ChildItem $dir
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\CyberTux.lnk")) { throw "no Start menu entry" }
+          Run-Exe "$dir\CyberTux.exe" @("--version")
+          $un = Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          Start-Sleep -Seconds 5
+          if (Test-Path "$dir\CyberTux.exe") { throw "uninstaller left CyberTux.exe behind" }
+          Write-Output "installer, program and uninstaller OK"
       - uses: actions/upload-artifact@v4
         with:
           name: windows
