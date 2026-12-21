@@ -137,7 +137,7 @@ pub async fn connect(bm: &Bookmark, secret: Option<&str>, trusted: Option<Public
     };
 
     let user = if bm.username.trim().is_empty() {
-        std::env::var("USER").unwrap_or_else(|_| "root".into())
+        std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "root".into())
     } else {
         bm.username.trim().to_string()
     };
@@ -207,10 +207,40 @@ async fn auth_password(handle: &mut Handle<Handler>, user: &str, pw: &str) -> Re
     Ok(false)
 }
 
-async fn auth_agent(handle: &mut Handle<Handler>, user: &str) -> Result<bool> {
-    let mut agent = keys::agent::client::AgentClient::connect_env()
+#[cfg(unix)]
+async fn connect_agent() -> Result<keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>> {
+    Ok(keys::agent::client::AgentClient::connect_env()
         .await
-        .map_err(|e| anyhow!("Could not reach ssh-agent (is SSH_AUTH_SOCK set?): {e}"))?;
+        .map_err(|e| anyhow!("Could not reach ssh-agent (is SSH_AUTH_SOCK set?): {e}"))?
+        .dynamic())
+}
+
+/// Windows: the OpenSSH agent service (named pipe) first, then PuTTY's Pageant.
+#[cfg(windows)]
+async fn connect_agent() -> Result<keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>> {
+    use keys::agent::client::AgentClient;
+    let pipe = std::env::var("SSH_AUTH_SOCK").unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".into());
+    if let Ok(a) = AgentClient::connect_named_pipe(&pipe).await {
+        if a_has_keys(a.dynamic()).await.is_some() {
+            return Ok(AgentClient::connect_named_pipe(&pipe).await.map_err(|e| anyhow!("{e}"))?.dynamic());
+        }
+    }
+    match AgentClient::connect_pageant().await {
+        Ok(a) => Ok(a.dynamic()),
+        Err(e) => bail!("Could not reach an SSH agent (Windows OpenSSH agent service or Pageant): {e}"),
+    }
+}
+
+#[cfg(windows)]
+async fn a_has_keys(mut a: keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>) -> Option<()> {
+    match a.request_identities().await {
+        Ok(ids) if !ids.is_empty() => Some(()),
+        _ => None,
+    }
+}
+
+async fn auth_agent(handle: &mut Handle<Handler>, user: &str) -> Result<bool> {
+    let mut agent = connect_agent().await?;
     let ids = agent.request_identities().await?;
     if ids.is_empty() {
         bail!("ssh-agent has no keys loaded (run ssh-add)");

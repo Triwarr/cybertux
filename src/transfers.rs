@@ -1,6 +1,6 @@
 //! Transfer queue: uploads and downloads of files and whole folders, run in parallel.
 
-use crate::model::{file_name, join_path, parent_path};
+use crate::model::{file_name, join_path, local_name, local_rel, parent_path};
 use crate::remote::{unique_local, unique_remote, walk_local, Progress, SharedRemote};
 use crate::store::OverwriteMode;
 use anyhow::Result;
@@ -203,7 +203,7 @@ async fn run(remote: &SharedRemote, t: &Transfer, ow: OverwriteMode) -> Result<(
     match &t.job {
         Job::Download { remote: rpath, is_dir, local_dir, exact } => {
             if *is_dir {
-                let base = local_dir.join(file_name(rpath));
+                let base = local_dir.join(local_name(&file_name(rpath)));
                 let files = remote.walk(rpath).await?;
                 let total: u64 = files.iter().filter_map(|f| f.2).sum();
                 t.progress.total.store(total, Ordering::Relaxed);
@@ -213,7 +213,7 @@ async fn run(remote: &SharedRemote, t: &Transfer, ow: OverwriteMode) -> Result<(
                     if t.progress.cancelled() {
                         anyhow::bail!("Cancelled");
                     }
-                    let dest = base.join(&rel);
+                    let dest = base.join(local_rel(&rel));
                     if size.is_none() {
                         tokio::fs::create_dir_all(&dest).await?;
                         continue;
@@ -234,7 +234,7 @@ async fn run(remote: &SharedRemote, t: &Transfer, ow: OverwriteMode) -> Result<(
                 }
                 let dest = match exact {
                     Some(p) => Some(p.clone()),
-                    None => resolve_local(local_dir.join(file_name(rpath)), ow),
+                    None => resolve_local(local_dir.join(local_name(&file_name(rpath))), ow),
                 };
                 if let Some(dest) = dest {
                     remote.download(rpath, &dest, &t.progress).await?;

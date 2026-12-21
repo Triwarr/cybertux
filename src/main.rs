@@ -1,3 +1,6 @@
+// No console window behind the app on Windows (release builds).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod cloud;
 mod dnd;
@@ -21,6 +24,18 @@ fn main() -> eframe::Result<()> {
         .expect("tokio runtime");
 
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.len() > 1 {
+        // Command-line modes (--selftest, --version, …) print text: attach to the
+        // terminal that started us, since the release .exe has no console of its own.
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        }
+    }
+    if args.get(1).map(|a| a == "--version" || a == "-V").unwrap_or(false) {
+        println!("CyberTux {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if args.get(1).map(|a| a == "--edgetest").unwrap_or(false) {
         let url = args.get(2).cloned().unwrap_or_default();
         let secret = args.get(3).cloned().filter(|s| !s.is_empty());
@@ -56,6 +71,7 @@ fn main() -> eframe::Result<()> {
         // winit 0.30 has no file drag-and-drop on native Wayland, so run through
         // XWayland, where dropping from Nemo/Dolphin/Nautilus works everywhere.
         // Native Wayland is used when there's no XWayland (no DISPLAY), or with CYBERTUX_WAYLAND=1.
+        #[cfg(target_os = "linux")]
         event_loop_builder: if std::env::var_os("CYBERTUX_WAYLAND").is_some() || std::env::var_os("DISPLAY").is_none() {
             None
         } else {
@@ -64,6 +80,8 @@ fn main() -> eframe::Result<()> {
                 b.with_x11();
             }))
         },
+        // Window size/position: in the portable data folder when running portable.
+        persistence_path: store::portable_dir().map(|d| d.join("config").join("window.ron")),
         ..Default::default()
     };
     let handle = rt.handle().clone();

@@ -88,7 +88,7 @@ impl Pen<'_> {
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let w = (rect.width() / 13.0).clamp(1.2, 2.2);
     let pen = Pen { p: painter, r: rect, s: Stroke::new(w, color) };
-    let bg = Color32::WHITE;
+    let bg = pal::bg();
     match icon {
         Icon::Globe => {
             pen.circle(0.5, 0.5, 0.42);
@@ -167,13 +167,13 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.filled(&[(0.06, 0.20), (0.40, 0.20), (0.48, 0.30), (0.94, 0.30), (0.94, 0.84), (0.06, 0.84)], back);
             pen.filled(&[(0.06, 0.38), (0.94, 0.38), (0.94, 0.84), (0.06, 0.84)], front);
             if icon == Icon::ShowFolder {
-                let s = Stroke::new(w, Color32::from_gray(60));
+                let s = Stroke::new(w, pal::ink());
                 painter.circle_stroke(pen.at(0.52, 0.58), 0.13 * pen.u(), s);
-                painter.line_segment([pen.at(0.61, 0.68), pen.at(0.74, 0.80)], Stroke::new(w * 1.4, Color32::from_gray(60)));
+                painter.line_segment([pen.at(0.61, 0.68), pen.at(0.74, 0.80)], Stroke::new(w * 1.4, pal::ink()));
             }
         }
         Icon::File | Icon::OpenFile => {
-            let edge = Color32::from_gray(140);
+            let edge = pal::edge();
             let s = Stroke::new(w * 0.8, edge);
             let v: Vec<Pos2> = [(0.20, 0.08), (0.62, 0.08), (0.82, 0.28), (0.82, 0.92), (0.20, 0.92)].iter().map(|&(x, y)| pen.at(x, y)).collect();
             painter.add(PathShape::convex_polygon(v, bg, s));
@@ -225,13 +225,57 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, enabled: bool,
     let size = Vec2::splat(26.0);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
     let p = ui.painter();
-    let hover_bg = Color32::from_rgb(0xe5, 0xf3, 0xff);
     if selected {
-        p.rect(rect, 3.0, Color32::from_rgb(0xcc, 0xe8, 0xff), Stroke::new(1.0, Color32::from_rgb(0x99, 0xd1, 0xff)), egui::StrokeKind::Inside);
+        p.rect(rect, 3.0, pal::select_bg(), Stroke::new(1.0, pal::hover_stroke()), egui::StrokeKind::Inside);
     } else if enabled && resp.hovered() {
-        p.rect(rect, 3.0, hover_bg, Stroke::new(1.0, Color32::from_rgb(0x99, 0xd1, 0xff)), egui::StrokeKind::Inside);
+        p.rect(rect, 3.0, pal::hover_bg(), Stroke::new(1.0, pal::hover_stroke()), egui::StrokeKind::Inside);
     }
-    let col = if enabled { Color32::from_gray(50) } else { Color32::from_gray(185) };
+    let col = if enabled { pal::text() } else { pal::disabled() };
     paint(p, rect.shrink(6.0), icon, col);
     if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
+}
+
+/// Colours for the light (Windows 11 style) and dark themes. Switched once per frame.
+pub mod pal {
+    use egui::Color32;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static DARK: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_dark(d: bool) {
+        DARK.store(d, Ordering::Relaxed);
+    }
+    fn dark() -> bool {
+        DARK.load(Ordering::Relaxed)
+    }
+    fn pick(light: Color32, dark_c: Color32) -> Color32 {
+        if dark() { dark_c } else { light }
+    }
+
+    /// Window / list background.
+    pub fn bg() -> Color32 { pick(Color32::WHITE, Color32::from_rgb(0x1f, 0x1f, 0x1f)) }
+    /// Main text.
+    pub fn text() -> Color32 { pick(Color32::from_gray(20), Color32::from_gray(230)) }
+    /// Secondary text.
+    pub fn muted() -> Color32 { pick(Color32::from_gray(0x60), Color32::from_gray(0xa8)) }
+    pub fn disabled() -> Color32 { pick(Color32::from_gray(175), Color32::from_gray(95)) }
+    /// Dark details inside icons (magnifier handle, …).
+    pub fn ink() -> Color32 { pick(Color32::from_gray(60), Color32::from_gray(200)) }
+    pub fn edge() -> Color32 { pick(Color32::from_gray(140), Color32::from_gray(150)) }
+    /// Accent for icons and links.
+    pub fn accent() -> Color32 { pick(Color32::from_rgb(0x00, 0x78, 0xd4), Color32::from_rgb(0x4c, 0xb0, 0xff)) }
+    /// Accent behind white text (buttons): same in both themes.
+    pub fn accent_fill() -> Color32 { Color32::from_rgb(0x00, 0x67, 0xc0) }
+    pub fn danger_fill() -> Color32 { Color32::from_rgb(0xc4, 0x2b, 0x1c) }
+    pub fn error() -> Color32 { pick(Color32::from_rgb(0xc4, 0x2b, 0x1c), Color32::from_rgb(0xff, 0x7b, 0x6e)) }
+    pub fn success() -> Color32 { pick(Color32::from_rgb(0x10, 0x7c, 0x10), Color32::from_rgb(0x6c, 0xcb, 0x5f)) }
+    pub fn select_bg() -> Color32 { pick(Color32::from_rgb(0xcc, 0xe8, 0xff), Color32::from_rgb(0x1d, 0x45, 0x6b)) }
+    pub fn hover_bg() -> Color32 { pick(Color32::from_rgb(0xe5, 0xf3, 0xff), Color32::from_rgb(0x2a, 0x34, 0x40)) }
+    pub fn hover_stroke() -> Color32 { pick(Color32::from_rgb(0x99, 0xd1, 0xff), Color32::from_rgb(0x3d, 0x6e, 0x9e)) }
+    pub fn toolbar_bg() -> Color32 { pick(Color32::from_rgb(0xf3, 0xf3, 0xf3), Color32::from_rgb(0x2b, 0x2b, 0x2b)) }
+    pub fn border() -> Color32 { pick(Color32::from_rgb(0xd9, 0xd9, 0xd9), Color32::from_rgb(0x40, 0x40, 0x40)) }
+    /// Row separators.
+    pub fn line() -> Color32 { pick(Color32::from_gray(235), Color32::from_gray(0x33)) }
+    /// Progress bar track.
+    pub fn track() -> Color32 { pick(Color32::from_gray(225), Color32::from_gray(0x44)) }
 }

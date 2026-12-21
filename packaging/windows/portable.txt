@@ -1,0 +1,9 @@
+CyberTux portable mode
+
+Because this file is next to CyberTux.exe, CyberTux keeps its bookmarks, history and
+settings in the "data" folder beside it instead of in your user profile. Copy the whole
+folder to move it to another PC or a USB stick.
+
+Saved passwords are kept in Windows Credential Manager, not in this folder.
+
+Delete this file to make CyberTux use your user profile like the installed version.

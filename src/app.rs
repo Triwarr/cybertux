@@ -23,13 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 // Windows-like palette.
-const ACCENT: Color32 = Color32::from_rgb(0x00, 0x78, 0xd4);
-const SELECT_BG: Color32 = Color32::from_rgb(0xcc, 0xe8, 0xff);
-const HOVER_BG: Color32 = Color32::from_rgb(0xe5, 0xf3, 0xff);
-const TOOLBAR_BG: Color32 = Color32::from_rgb(0xf3, 0xf3, 0xf3);
-const BORDER: Color32 = Color32::from_rgb(0xd9, 0xd9, 0xd9);
-const MUTED: Color32 = Color32::from_rgb(0x60, 0x60, 0x60);
-const ERROR: Color32 = Color32::from_rgb(0xc4, 0x2b, 0x1c);
+use crate::icons::pal::*;
 
 enum Event {
     Connected { gen: u64, bm: Bookmark, remote: SharedRemote, start: String, secret: Option<String>, remember: bool },
@@ -240,9 +234,9 @@ pub struct CyberTuxApp {
 
 impl CyberTuxApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle) -> Self {
-        apply_style(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
         let settings = store::load_settings();
+        apply_style(&cc.egui_ctx, settings.appearance);
         let logo = cc.egui_ctx.load_texture("logo", icon::logo_image(), egui::TextureOptions::LINEAR);
         let bookmarks = store::load_bookmarks();
         let view = View::Bookmarks;
@@ -550,7 +544,7 @@ impl CyberTuxApp {
 
     fn open_or_edit(&mut self, e: RemoteEntry, watch: bool) {
         let dir = store::cache_dir().join("edit").join(Uuid::new_v4().to_string());
-        let local = dir.join(&e.name);
+        let local = dir.join(local_name(&e.name));
         let send = self.send();
         let (l2, r2) = (local.clone(), e.path.clone());
         let on_done: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -1098,6 +1092,16 @@ impl CyberTuxApp {
                 if ui.checkbox(&mut self.settings.show_hidden, "Show Hidden Files").changed() {
                     let _ = store::save_settings(&self.settings);
                 }
+                ui.menu_button("Appearance", |ui| {
+                    for a in [store::Appearance::System, store::Appearance::Light, store::Appearance::Dark] {
+                        if ui.radio(self.settings.appearance == a, a.label()).clicked() {
+                            self.settings.appearance = a;
+                            apply_style(ui.ctx(), a);
+                            let _ = store::save_settings(&self.settings);
+                            ui.close();
+                        }
+                    }
+                });
                 ui.separator();
                 if ui.button("Toggle Bookmarks").clicked() {
                     acts.push(Action::SetView(View::Bookmarks));
@@ -1191,7 +1195,7 @@ impl CyberTuxApp {
                     egui::Popup::menu(&b).show(|ui| {
                         ui.set_min_width(220.0);
                         if self.bookmarks.is_empty() && self.history.is_empty() {
-                            ui.label(RichText::new("No bookmarks or history").color(MUTED));
+                            ui.label(RichText::new("No bookmarks or history").color(muted()));
                         }
                         for bm in &self.bookmarks {
                             if ui.button(bm.display_name()).clicked() {
@@ -1208,7 +1212,7 @@ impl CyberTuxApp {
                         }
                     });
                 });
-                ui.label(RichText::new("Quick Connect").size(11.0).color(MUTED));
+                ui.label(RichText::new("Quick Connect").size(11.0).color(muted()));
             });
             ui.add_space(6.0);
             let action = tool_button(ui, Icon::Gear, "Action ▾", connected);
@@ -1361,18 +1365,18 @@ impl CyberTuxApp {
                 if let Some(s) = &self.session {
                     let secure = !matches!(s.bm.protocol, Protocol::Ftp | Protocol::WebDav)
                         && !(s.bm.protocol.is_cloud() && crate::cloud::base_url(&s.bm).starts_with("http://"));
-                    ui.label(RichText::new(s.bm.subtitle()).size(12.0).color(MUTED));
+                    ui.label(RichText::new(s.bm.subtitle()).size(12.0).color(muted()));
                     let (r, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    icons::paint(ui.painter(), r, if secure { Icon::Lock } else { Icon::Unlock }, if secure { Color32::from_rgb(0x10, 0x7c, 0x10) } else { ERROR });
+                    icons::paint(ui.painter(), r, if secure { Icon::Lock } else { Icon::Unlock }, if secure { success() } else { error() });
                     resp.on_hover_text(if secure { "Encrypted connection" } else { "Unencrypted connection: passwords are sent in plain text" });
                 }
                 if !self.edits.is_empty() {
-                    ui.label(RichText::new(format!("Editing {} file(s)", self.edits.len())).size(12.0).color(MUTED));
+                    ui.label(RichText::new(format!("Editing {} file(s)", self.edits.len())).size(12.0).color(muted()));
                 }
                 if !self.filter.is_empty() && self.view == View::Browser {
                     let shown = self.visible_entries().len();
                     let total = self.session.as_ref().map(|s| s.entries.len()).unwrap_or(0);
-                    ui.label(RichText::new(format!("Search: {shown} of {total} shown")).size(12.0).color(ACCENT));
+                    ui.label(RichText::new(format!("Search: {shown} of {total} shown")).size(12.0).color(accent()));
                 }
             });
         });
@@ -1425,7 +1429,7 @@ impl CyberTuxApp {
                         }
                         if sort == c {
                             let (ar, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                            icons::paint(ui.painter(), ar, if asc { Icon::SortUp } else { Icon::SortDown }, MUTED);
+                            icons::paint(ui.painter(), ar, if asc { Icon::SortUp } else { Icon::SortDown }, muted());
                         }
                     });
                 };
@@ -1445,10 +1449,10 @@ impl CyberTuxApp {
                     let cut = cut_paths.contains(&e.path);
                     row.col(|ui| {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                        icons::paint(ui.painter(), r, if e.is_dir { Icon::Folder } else { Icon::File }, MUTED);
+                        icons::paint(ui.painter(), r, if e.is_dir { Icon::Folder } else { Icon::File }, muted());
                         if cut {
                             // Cut items look faded until they're pasted, like in a file manager.
-                            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(255, 255, 255, 150));
+                            ui.painter().rect_filled(r, CornerRadius::ZERO, bg().gamma_multiply(0.6));
                         }
                         ui.add_space(4.0);
                         if cut {
@@ -1458,14 +1462,14 @@ impl CyberTuxApp {
                         }
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(e.size.map(fmt_size).unwrap_or_else(|| "--".into())).color(MUTED));
+                        ui.label(RichText::new(e.size.map(fmt_size).unwrap_or_else(|| "--".into())).color(muted()));
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(e.modified.map(fmt_time).unwrap_or_default()).color(MUTED));
+                        ui.label(RichText::new(e.modified.map(fmt_time).unwrap_or_default()).color(muted()));
                     });
                     if show_perms {
                         row.col(|ui| {
-                            ui.label(RichText::new(e.permissions.map(|p| fmt_perms(p, e.is_dir)).unwrap_or_default()).monospace().color(MUTED));
+                            ui.label(RichText::new(e.permissions.map(|p| fmt_perms(p, e.is_dir)).unwrap_or_default()).monospace().color(muted()));
                         });
                     }
                     let resp = row.response();
@@ -1622,7 +1626,7 @@ impl CyberTuxApp {
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("cybertux_drag")));
             let galley = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), Color32::WHITE);
             let rect = egui::Rect::from_min_size(p + Vec2::new(16.0, 14.0), galley.size() + Vec2::new(20.0, 10.0));
-            painter.rect_filled(rect, CornerRadius::same(5), if target.is_some() { ACCENT } else { Color32::from_gray(90) });
+            painter.rect_filled(rect, CornerRadius::same(5), if target.is_some() { accent_fill() } else { Color32::from_gray(90) });
             painter.galley(rect.min + Vec2::new(10.0, 5.0), galley, Color32::WHITE);
         }
         ctx.set_cursor_icon(if target.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::NoDrop });
@@ -1649,7 +1653,7 @@ impl CyberTuxApp {
                     ui.label(format!("Connecting to {c}…"));
                 });
             } else {
-                ui.label(RichText::new("Not connected").size(16.0).color(MUTED));
+                ui.label(RichText::new("Not connected").size(16.0).color(muted()));
                 ui.add_space(8.0);
                 if ui.button("Open Connection…").clicked() {
                     acts.push(Action::OpenConnection);
@@ -1663,7 +1667,7 @@ impl CyberTuxApp {
     fn bookmark_list(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>, history: bool) {
         let list = if history { self.history.clone() } else { self.bookmarks.clone() };
         egui::Panel::bottom(if history { "hist_bar" } else { "bm_bar" })
-            .frame(egui::Frame::new().fill(TOOLBAR_BG).inner_margin(4.0).stroke(Stroke::new(1.0, BORDER)))
+            .frame(egui::Frame::new().fill(toolbar_bg()).inner_margin(4.0).stroke(Stroke::new(1.0, border())))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if history {
@@ -1683,15 +1687,15 @@ impl CyberTuxApp {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{} {}", list.len(), match (history, list.len()) { (true, _) => "Recent", (false, 1) => "Bookmark", _ => "Bookmarks" })).color(MUTED));
+                        ui.label(RichText::new(format!("{} {}", list.len(), match (history, list.len()) { (true, _) => "Recent", (false, 1) => "Bookmark", _ => "Bookmarks" })).color(muted()));
                     });
                 });
             });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::WHITE)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(bg())).show(ui, |ui| {
             if list.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(60.0);
-                    ui.label(RichText::new(if history { "No recent connections" } else { "No bookmarks yet" }).size(15.0).color(MUTED));
+                    ui.label(RichText::new(if history { "No recent connections" } else { "No bookmarks yet" }).size(15.0).color(muted()));
                     if !history {
                         ui.add_space(6.0);
                         if ui.button("New Bookmark").clicked() {
@@ -1707,20 +1711,20 @@ impl CyberTuxApp {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
                     let p = ui.painter();
                     if selected {
-                        p.rect_filled(rect, CornerRadius::ZERO, SELECT_BG);
+                        p.rect_filled(rect, CornerRadius::ZERO, select_bg());
                     } else if resp.hovered() {
-                        p.rect_filled(rect, CornerRadius::ZERO, HOVER_BG);
+                        p.rect_filled(rect, CornerRadius::ZERO, hover_bg());
                     }
-                    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, Color32::from_gray(235)));
+                    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, line()));
                     let icon_rect = egui::Rect::from_min_size(rect.min + Vec2::new(10.0, 9.0), Vec2::splat(40.0));
                     p.rect_filled(icon_rect, CornerRadius::same(6), protocol_color(bm.protocol));
-                    p.text(icon_rect.center(), egui::Align2::CENTER_CENTER, bm.protocol.short(), egui::FontId::proportional(if bm.protocol.short().len() > 4 { 9.0 } else { 11.0 }), Color32::WHITE);
+                    p.text(icon_rect.center(), egui::Align2::CENTER_CENTER, bm.protocol.short(), egui::FontId::proportional(match bm.protocol.short().len() { 0..=4 => 11.0, 5..=6 => 9.0, _ => 7.5 }), Color32::WHITE);
                     let x = rect.min.x + 62.0;
-                    p.text(egui::pos2(x, rect.min.y + 8.0), egui::Align2::LEFT_TOP, bm.display_name(), egui::FontId::proportional(14.0), Color32::from_gray(20));
+                    p.text(egui::pos2(x, rect.min.y + 8.0), egui::Align2::LEFT_TOP, bm.display_name(), egui::FontId::proportional(14.0), text());
                     let host = bm.url();
-                    p.text(egui::pos2(x, rect.min.y + 26.0), egui::Align2::LEFT_TOP, host, egui::FontId::proportional(12.0), MUTED);
+                    p.text(egui::pos2(x, rect.min.y + 26.0), egui::Align2::LEFT_TOP, host, egui::FontId::proportional(12.0), muted());
                     if !bm.username.is_empty() {
-                        p.text(egui::pos2(x, rect.min.y + 41.0), egui::Align2::LEFT_TOP, &bm.username, egui::FontId::proportional(11.0), MUTED);
+                        p.text(egui::pos2(x, rect.min.y + 41.0), egui::Align2::LEFT_TOP, &bm.username, egui::FontId::proportional(11.0), muted());
                     }
                     if resp.clicked() && !history {
                         self.selected_bookmark = Some(bm.id);
@@ -1784,13 +1788,13 @@ impl CyberTuxApp {
                     }
                 }
                 if let Some(e) = &d.error {
-                    ui.label(RichText::new(e).color(ERROR));
+                    ui.label(RichText::new(e).color(error()));
                 }
                 ui.add_space(8.0);
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("  Connect  ").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                        if ui.add(egui::Button::new(RichText::new("  Connect  ").color(Color32::WHITE)).fill(accent_fill())).clicked() {
                             go = true;
                         }
                         if ui.button("  Cancel  ").clicked() {
@@ -1858,7 +1862,7 @@ impl CyberTuxApp {
                     ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(42.0)));
                     ui.vertical(|ui| {
                         ui.heading(if p.passphrase { "Private Key Passphrase" } else { "Login" });
-                        let col = if p.message.starts_with("Login failed") { ERROR } else { MUTED };
+                        let col = if p.message.starts_with("Login failed") { error() } else { muted() };
                         ui.label(RichText::new(&p.message).color(col));
                     });
                 });
@@ -1881,7 +1885,7 @@ impl CyberTuxApp {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("  Login  ").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("  Login  ").color(Color32::WHITE)).fill(accent_fill())).clicked() {
                         go = true;
                     }
                     if ui.button("  Cancel  ").clicked() {
@@ -1926,7 +1930,7 @@ impl CyberTuxApp {
             Modal::new(Id::unique("host_prompt")).show(ctx, |ui| {
                 ui.set_width(460.0);
                 if changed {
-                    ui.heading(RichText::new("Host key mismatch").color(ERROR));
+                    ui.heading(RichText::new("Host key mismatch").color(error()));
                     ui.label(format!("The host key for {host} does not match the one saved before. Someone could be intercepting your connection, or the server was reinstalled."));
                 } else {
                     ui.heading("Unknown fingerprint");
@@ -1971,7 +1975,7 @@ impl CyberTuxApp {
                 let azure = self.session.as_ref().map(|s| s.bm.protocol == Protocol::AzureBlob).unwrap_or(false);
                 ui.heading(if cloud_root { if azure { "Create new container" } else { "Create new bucket" } } else { "Create new folder" });
                 if cloud_root {
-                    ui.label(RichText::new("Bucket names must be lowercase letters, digits, dots and dashes.").small().color(MUTED));
+                    ui.label(RichText::new("Bucket names must be lowercase letters, digits, dots and dashes.").small().color(muted()));
                 }
                 let r = ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY));
                 r.request_focus();
@@ -2088,11 +2092,11 @@ impl CyberTuxApp {
                 let what = if v.len() == 1 { format!("“{}”", v[0].name) } else { format!("{} items", v.len()) };
                 ui.label(format!("Do you want to delete {what}? This cannot be undone."));
                 if v.iter().any(|e| e.is_dir) {
-                    ui.label(RichText::new("Folders are deleted with everything inside them.").color(ERROR));
+                    ui.label(RichText::new("Folders are deleted with everything inside them.").color(error()));
                 }
                 ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("  Delete  ").color(Color32::WHITE)).fill(ERROR)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("  Delete  ").color(Color32::WHITE)).fill(danger_fill())).clicked() {
                         go = true;
                     }
                     if ui.button("  Cancel  ").clicked() {
@@ -2135,12 +2139,12 @@ impl CyberTuxApp {
                     }
                     ui.checkbox(&mut ed.bm.save_secret, "Save password in system keyring");
                     if let Some(e) = &ed.error {
-                        ui.label(RichText::new(e).color(ERROR));
+                        ui.label(RichText::new(e).color(error()));
                     }
                     ui.add_space(6.0);
                     ui.separator();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("  Save  ").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                        if ui.add(egui::Button::new(RichText::new("  Save  ").color(Color32::WHITE)).fill(accent_fill())).clicked() {
                             save = true;
                         }
                         if ui.button("  Save & Connect  ").clicked() {
@@ -2197,13 +2201,13 @@ impl CyberTuxApp {
                 ui.set_width(400.0);
                 ui.heading("Transfers in progress");
                 ui.label(format!("{n} transfer(s) are still running. Quitting stops them."));
-                ui.label(RichText::new("Stopped uploads leave the files on the server unchanged; stopped downloads are removed.").small().color(MUTED));
+                ui.label(RichText::new("Stopped uploads leave the files on the server unchanged; stopped downloads are removed.").small().color(muted()));
                 if !self.edits.is_empty() {
-                    ui.label(RichText::new("Files you are editing will no longer be uploaded when you save them.").small().color(MUTED));
+                    ui.label(RichText::new("Files you are editing will no longer be uploaded when you save them.").small().color(muted()));
                 }
                 ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("  Quit  ").color(Color32::WHITE)).fill(ERROR)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("  Quit  ").color(Color32::WHITE)).fill(danger_fill())).clicked() {
                         quit = true;
                     }
                     if ui.button("  Keep running  ").clicked() {
@@ -2235,7 +2239,7 @@ impl CyberTuxApp {
             let fresh_error = self.error_seen.as_deref() != Some(msg.as_str());
             Modal::new(Id::unique("error")).show(ctx, |ui| {
                 ui.set_width(440.0);
-                ui.heading(RichText::new("Error").color(ERROR));
+                ui.heading(RichText::new("Error").color(error()));
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                     ui.label(&msg);
@@ -2289,27 +2293,27 @@ impl CyberTuxApp {
                 match info.tab {
                     InfoTab::General => {
                         egui::Grid::new("infogrid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                            ui.label(RichText::new("Name").color(MUTED));
+                            ui.label(RichText::new("Name").color(muted()));
                             ui.label(&info.entry.name);
                             ui.end_row();
-                            ui.label(RichText::new("Kind").color(MUTED));
+                            ui.label(RichText::new("Kind").color(muted()));
                             ui.label(if info.entry.is_dir { "Folder".to_string() } else { kind_of(&info.entry.name) });
                             ui.end_row();
-                            ui.label(RichText::new("Size").color(MUTED));
+                            ui.label(RichText::new("Size").color(muted()));
                             ui.label(info.entry.size.map(|s| format!("{} ({s} bytes)", fmt_size(s))).unwrap_or_else(|| "--".into()));
                             ui.end_row();
-                            ui.label(RichText::new("Where").color(MUTED));
+                            ui.label(RichText::new("Where").color(muted()));
                             ui.label(parent_path(&info.entry.path));
                             ui.end_row();
-                            ui.label(RichText::new("Modified").color(MUTED));
+                            ui.label(RichText::new("Modified").color(muted()));
                             ui.label(info.entry.modified.map(fmt_time).unwrap_or_else(|| "Unknown".into()));
                             ui.end_row();
                             if let Some(p) = info.entry.permissions {
-                                ui.label(RichText::new("Permissions").color(MUTED));
+                                ui.label(RichText::new("Permissions").color(muted()));
                                 ui.label(format!("{} ({:o})", fmt_perms(p, info.entry.is_dir), p));
                                 ui.end_row();
                             }
-                            ui.label(RichText::new("URL").color(MUTED));
+                            ui.label(RichText::new("URL").color(muted()));
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&url).small());
                                 if ui.small_button("Copy").clicked() {
@@ -2352,7 +2356,7 @@ impl CyberTuxApp {
                                     }
                                 }
                             }
-                            ui.label(RichText::new(fmt_perms(info.mode, info.entry.is_dir)).monospace().color(MUTED));
+                            ui.label(RichText::new(fmt_perms(info.mode, info.entry.is_dir)).monospace().color(muted()));
                         });
                         ui.add_space(6.0);
                         if ui.button("  Apply  ").clicked() {
@@ -2401,10 +2405,19 @@ impl CyberTuxApp {
                     PrefsTab::General => {
                         changed |= ui.checkbox(&mut s.confirm_delete, "Confirm before deleting files").changed();
                         ui.add_space(4.0);
-                        ui.label(RichText::new(format!("Settings folder: {}", store::config_dir().display())).small().color(MUTED));
+                        ui.label(RichText::new(format!("Settings folder: {}", store::config_dir().display())).small().color(muted()));
                     }
                     PrefsTab::Browser => {
                         changed |= ui.checkbox(&mut s.show_hidden, "Show hidden files").changed();
+                        ui.horizontal(|ui| {
+                            ui.label("Appearance");
+                            for a in [store::Appearance::System, store::Appearance::Light, store::Appearance::Dark] {
+                                if ui.radio(s.appearance == a, a.label()).clicked() && s.appearance != a {
+                                    s.appearance = a;
+                                    changed = true;
+                                }
+                            }
+                        });
                     }
                     PrefsTab::Transfers => {
                         egui::Grid::new("tgrid").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
@@ -2440,6 +2453,7 @@ impl CyberTuxApp {
             self.queue.set_limit(n);
         }
         if changed {
+            apply_style(ctx, self.settings.appearance);
             self.save_settings();
         }
         if pick_dir {
@@ -2472,10 +2486,11 @@ impl CyberTuxApp {
                     ui.heading("CyberTux");
                     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                     ui.add_space(4.0);
-                    ui.label("A native Linux file transfer client.");
-                    ui.label(RichText::new("SFTP · FTP · FTPS · WebDAV · S3 · Azure · Google Cloud Storage · Backblaze B2").small().color(MUTED));
+                    ui.label("A clean-room implementation of Cyberduck for Linux and Windows.");
+                    ui.label(RichText::new("SFTP · FTP · FTPS · WebDAV · S3 · Azure · Google Cloud Storage · Backblaze B2").small().color(muted()));
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Independent project; not affiliated with Cyberduck or iterate GmbH.").small().color(MUTED));
+                    ui.label(RichText::new("© 2026 Triwarr · GNU GPL v3 or later").small().color(muted()));
+                    ui.label(RichText::new("Written from scratch; not affiliated with iterate GmbH, the makers of Cyberduck.").small().color(muted()));
                 });
             });
         if !open {
@@ -2512,7 +2527,7 @@ impl CyberTuxApp {
     fn transfers_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
         let sel = self.selected_transfer.and_then(|id| self.queue.items.iter().find(|t| t.id == id).cloned());
-        egui::Panel::top("ttool").frame(egui::Frame::new().fill(TOOLBAR_BG).inner_margin(4.0)).show(ui, |ui| {
+        egui::Panel::top("ttool").frame(egui::Frame::new().fill(toolbar_bg()).inner_margin(4.0)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let st = sel.as_ref().map(|t| t.status());
                 let retryable = matches!(st, Some(Status::Failed(_)) | Some(Status::Cancelled));
@@ -2552,7 +2567,7 @@ impl CyberTuxApp {
                 }
             });
         });
-        egui::Panel::bottom("tbottom").frame(egui::Frame::new().fill(TOOLBAR_BG).inner_margin(6.0)).show(ui, |ui| {
+        egui::Panel::bottom("tbottom").frame(egui::Frame::new().fill(toolbar_bg()).inner_margin(6.0)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Connections:");
                 let mut n = self.settings.max_parallel_transfers;
@@ -2576,9 +2591,9 @@ impl CyberTuxApp {
                 }
             });
         });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::WHITE)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(bg())).show(ui, |ui| {
             if self.queue.items.is_empty() {
-                ui.centered_and_justified(|ui| ui.label(RichText::new("No transfers").color(MUTED)));
+                ui.centered_and_justified(|ui| ui.label(RichText::new("No transfers").color(muted())));
                 return;
             }
             let mut any_active = false;
@@ -2590,18 +2605,18 @@ impl CyberTuxApp {
                     let selected = self.selected_transfer == Some(t.id);
                     let p = ui.painter();
                     if selected {
-                        p.rect_filled(rect, CornerRadius::ZERO, SELECT_BG);
+                        p.rect_filled(rect, CornerRadius::ZERO, select_bg());
                     } else if resp.hovered() {
-                        p.rect_filled(rect, CornerRadius::ZERO, HOVER_BG);
+                        p.rect_filled(rect, CornerRadius::ZERO, hover_bg());
                     }
-                    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, Color32::from_gray(235)));
-                    let acol = if t.job.is_upload() { Color32::from_rgb(0x10, 0x7c, 0x10) } else { ACCENT };
+                    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, line()));
+                    let acol = if t.job.is_upload() { success() } else { accent() };
                     let ir = egui::Rect::from_center_size(rect.min + Vec2::new(20.0, 32.0), Vec2::splat(24.0));
                     icons::paint(p, ir, if t.job.is_upload() { Icon::Upload } else { Icon::Download }, acol);
                     let x = rect.min.x + 40.0;
                     let w = rect.width() - 52.0;
-                    p.text(egui::pos2(x, rect.min.y + 6.0), egui::Align2::LEFT_TOP, t.job.label(), egui::FontId::proportional(13.5), Color32::from_gray(20));
-                    p.text(egui::pos2(x, rect.min.y + 23.0), egui::Align2::LEFT_TOP, t.job.detail(), egui::FontId::proportional(10.5), MUTED);
+                    p.text(egui::pos2(x, rect.min.y + 6.0), egui::Align2::LEFT_TOP, t.job.label(), egui::FontId::proportional(13.5), text());
+                    p.text(egui::pos2(x, rect.min.y + 23.0), egui::Align2::LEFT_TOP, t.job.detail(), egui::FontId::proportional(10.5), muted());
                     let done = t.progress.done.load(Ordering::Relaxed);
                     let total = t.progress.total.load(Ordering::Relaxed);
                     let frac = match status {
@@ -2610,12 +2625,12 @@ impl CyberTuxApp {
                         _ => 0.0,
                     };
                     let bar = egui::Rect::from_min_size(egui::pos2(x, rect.min.y + 38.0), Vec2::new(w, 6.0));
-                    p.rect_filled(bar, CornerRadius::same(3), Color32::from_gray(225));
+                    p.rect_filled(bar, CornerRadius::same(3), track());
                     let col = match status {
-                        Status::Failed(_) => ERROR,
+                        Status::Failed(_) => error(),
                         Status::Cancelled => Color32::from_gray(150),
-                        Status::Done => Color32::from_rgb(0x10, 0x7c, 0x10),
-                        _ => ACCENT,
+                        Status::Done => success(),
+                        _ => accent(),
                     };
                     let mut fill = bar;
                     fill.set_width(bar.width() * frac);
@@ -2630,7 +2645,7 @@ impl CyberTuxApp {
                         Status::Cancelled => "Cancelled".to_string(),
                         Status::Failed(e) => format!("Failed: {}", first_line(e)),
                     };
-                    let tcol = if matches!(status, Status::Failed(_)) { ERROR } else { MUTED };
+                    let tcol = if matches!(status, Status::Failed(_)) { error() } else { muted() };
                     p.text(egui::pos2(x, rect.min.y + 48.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(11.0), tcol);
                     if resp.clicked() {
                         self.selected_transfer = Some(t.id);
@@ -2753,6 +2768,8 @@ impl CyberTuxApp {
 impl eframe::App for CyberTuxApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        // Light/dark can change with the system theme: pick this frame's palette.
+        icons::pal::set_dark(ctx.theme() == egui::Theme::Dark);
         // Closing the main window (X button, Alt+F4, taskbar, File > Exit) quits the whole
         // app: the Transfers window goes with it and running transfers are stopped.
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -2779,7 +2796,7 @@ impl eframe::App for CyberTuxApp {
         let in_browser = self.session.is_some() && self.view == View::Browser;
         self.drop_hover = None;
         if in_browser && (hovering || !dropped.is_empty()) {
-            if let Some((x, y)) = crate::dnd::x11_window(frame).and_then(crate::dnd::pointer_in_window) {
+            if let Some((x, y)) = crate::dnd::pointer_pos(frame) {
                 let ppp = ctx.pixels_per_point();
                 let pos = egui::pos2(x / ppp, y / ppp);
                 self.drop_hover = self.drop_targets.iter().find(|(r, _)| r.contains(pos)).map(|(_, p)| p.clone());
@@ -2801,25 +2818,25 @@ impl eframe::App for CyberTuxApp {
             self.drop_hover = None;
         }
 
-        egui::Panel::top("menubar").frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(4, 2))).show(ui, |ui| {
+        egui::Panel::top("menubar").frame(egui::Frame::new().fill(bg()).inner_margin(egui::Margin::symmetric(4, 2))).show(ui, |ui| {
             self.menu_bar(ui, &mut acts);
         });
         egui::Panel::top("toolbar")
-            .frame(egui::Frame::new().fill(TOOLBAR_BG).inner_margin(egui::Margin::symmetric(6, 4)).stroke(Stroke::new(1.0, BORDER)))
+            .frame(egui::Frame::new().fill(toolbar_bg()).inner_margin(egui::Margin::symmetric(6, 4)).stroke(Stroke::new(1.0, border())))
             .show(ui, |ui| {
                 self.toolbar(ui, &mut acts);
             });
         egui::Panel::top("pathbar")
-            .frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(6, 4)))
+            .frame(egui::Frame::new().fill(bg()).inner_margin(egui::Margin::symmetric(6, 4)))
             .show(ui, |ui| {
                 self.path_bar(ui, &mut acts);
             });
         egui::Panel::bottom("statusbar")
-            .frame(egui::Frame::new().fill(TOOLBAR_BG).inner_margin(egui::Margin::symmetric(8, 3)).stroke(Stroke::new(1.0, BORDER)))
+            .frame(egui::Frame::new().fill(toolbar_bg()).inner_margin(egui::Margin::symmetric(8, 3)).stroke(Stroke::new(1.0, border())))
             .show(ui, |ui| {
                 self.status_bar(ui);
             });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::WHITE)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(bg())).show(ui, |ui| {
             match self.view {
                 View::Bookmarks => self.bookmark_list(ui, &mut acts, false),
                 View::History => self.bookmark_list(ui, &mut acts, true),
@@ -2828,7 +2845,7 @@ impl eframe::App for CyberTuxApp {
             // Drop hint while dragging files over the window.
             if self.session.is_some() && self.view == View::Browser && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
                 let r = ui.max_rect();
-                ui.painter().rect_stroke(r.shrink(2.0), CornerRadius::same(4), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(r.shrink(2.0), CornerRadius::same(4), Stroke::new(2.0, accent()), egui::StrokeKind::Inside);
                 let target = match &self.drop_hover {
                     Some(p) => format!("Drop to upload into “{}”", file_name(p)),
                     None => format!("Drop to upload to {}", self.session.as_ref().map(|s| s.cwd.clone()).unwrap_or_default()),
@@ -2836,7 +2853,7 @@ impl eframe::App for CyberTuxApp {
                 let font = egui::FontId::proportional(14.0);
                 let galley = ui.painter().layout_no_wrap(target, font, Color32::WHITE);
                 let pill = egui::Rect::from_center_size(egui::pos2(r.center().x, r.max.y - 28.0), galley.size() + Vec2::new(28.0, 14.0));
-                ui.painter().rect_filled(pill, CornerRadius::same(14), ACCENT);
+                ui.painter().rect_filled(pill, CornerRadius::same(14), accent());
                 ui.painter().galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
             }
         });
@@ -2888,7 +2905,7 @@ fn connection_form(ui: &mut egui::Ui, bm: &mut Bookmark, password: &mut String, 
         // Editable URL: shows the connection as a link, and pasting a URL fills in the form.
         ui.label("URL");
         let mut text: String = ui.data(|d| d.get_temp(url_id)).unwrap_or_default();
-        let r = ui.add(TextEdit::singleline(&mut text).id(url_id.with("edit")).hint_text("Paste a URL to fill in the fields").desired_width(300.0).text_color(ACCENT));
+        let r = ui.add(TextEdit::singleline(&mut text).id(url_id.with("edit")).hint_text("Paste a URL to fill in the fields").desired_width(300.0).text_color(accent()));
         if r.has_focus() {
             ui.data_mut(|d| d.insert_temp(url_id, text.clone()));
         } else {
@@ -2982,7 +2999,7 @@ fn connection_form(ui: &mut egui::Ui, bm: &mut Bookmark, password: &mut String, 
         }
         if cloud && bm.path.trim_matches('/').is_empty() {
             ui.label("");
-            ui.label(RichText::new(format!("After connecting you'll see all your {}s as folders.", if bm.protocol == Protocol::AzureBlob { "container" } else { "bucket" })).small().color(MUTED));
+            ui.label(RichText::new(format!("After connecting you'll see all your {}s as folders.", if bm.protocol == Protocol::AzureBlob { "container" } else { "bucket" })).small().color(muted()));
             ui.end_row();
         }
     });
@@ -2994,7 +3011,7 @@ fn connection_form(ui: &mut egui::Ui, bm: &mut Bookmark, password: &mut String, 
             ui.end_row();
             if cloud {
                 ui.label("");
-                ui.label(RichText::new(format!("The first folder is the {}.", if bm.protocol == Protocol::AzureBlob { "container" } else { "bucket" })).small().color(MUTED));
+                ui.label(RichText::new(format!("The first folder is the {}.", if bm.protocol == Protocol::AzureBlob { "container" } else { "bucket" })).small().color(muted()));
                 ui.end_row();
             }
             if bm.protocol == Protocol::S3 {
@@ -3045,10 +3062,10 @@ fn tool_button(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> egu
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if enabled && resp.hovered() {
-        p.rect(rect, CornerRadius::same(3), HOVER_BG, Stroke::new(1.0, Color32::from_rgb(0x99, 0xd1, 0xff)), egui::StrokeKind::Inside);
+        p.rect(rect, CornerRadius::same(3), hover_bg(), Stroke::new(1.0, hover_stroke()), egui::StrokeKind::Inside);
     }
-    let col = if enabled { Color32::from_gray(30) } else { Color32::from_gray(170) };
-    let icol = if enabled { ACCENT } else { Color32::from_gray(185) };
+    let col = if enabled { text() } else { disabled() };
+    let icol = if enabled { accent() } else { disabled() };
     let ir = egui::Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 18.0), Vec2::splat(24.0));
     icons::paint(p, ir, icon, icol);
     let lc = rect.center_bottom() - Vec2::new(if dropdown { 5.0 } else { 0.0 }, 10.0);
@@ -3062,31 +3079,45 @@ fn tool_button(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> egu
     resp
 }
 
-fn apply_style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Light);
-    ctx.style_mut_of(egui::Theme::Light, |s| {
-        s.visuals.selection.bg_fill = SELECT_BG;
-        s.visuals.selection.stroke = Stroke::new(1.0, Color32::from_gray(20));
-        s.visuals.hyperlink_color = ACCENT;
-        s.visuals.panel_fill = Color32::WHITE;
-        s.visuals.window_fill = Color32::from_rgb(0xf9, 0xf9, 0xf9);
-        s.visuals.extreme_bg_color = Color32::WHITE;
-        s.visuals.faint_bg_color = Color32::from_gray(248);
-        s.visuals.widgets.hovered.weak_bg_fill = HOVER_BG;
-        s.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x99, 0xd1, 0xff));
-        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xfd, 0xfd, 0xfd);
-        s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_gray(205));
-        s.visuals.widgets.active.weak_bg_fill = SELECT_BG;
-        s.visuals.window_corner_radius = CornerRadius::same(6);
-        s.visuals.menu_corner_radius = CornerRadius::same(4);
-        for w in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active, &mut s.visuals.widgets.noninteractive] {
-            w.corner_radius = CornerRadius::same(3);
-        }
-        s.spacing.button_padding = Vec2::new(8.0, 4.0);
-        s.spacing.interact_size.y = 24.0;
-        // File-manager behaviour: clicks on rows select rows, not label text.
-        s.interaction.selectable_labels = false;
+fn apply_style(ctx: &egui::Context, pref: store::Appearance) {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let dark = theme == egui::Theme::Dark;
+        icons::pal::set_dark(dark);
+        ctx.style_mut_of(theme, |s| {
+            s.visuals.selection.bg_fill = select_bg();
+            s.visuals.selection.stroke = Stroke::new(1.0, text());
+            s.visuals.hyperlink_color = accent();
+            s.visuals.panel_fill = bg();
+            s.visuals.window_fill = if dark { Color32::from_rgb(0x2b, 0x2b, 0x2b) } else { Color32::from_rgb(0xf9, 0xf9, 0xf9) };
+            s.visuals.extreme_bg_color = if dark { Color32::from_rgb(0x18, 0x18, 0x18) } else { Color32::WHITE };
+            s.visuals.faint_bg_color = if dark { Color32::from_gray(0x26) } else { Color32::from_gray(248) };
+            s.visuals.widgets.hovered.weak_bg_fill = hover_bg();
+            s.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, hover_stroke());
+            s.visuals.widgets.inactive.weak_bg_fill = if dark { Color32::from_gray(0x37) } else { Color32::from_rgb(0xfd, 0xfd, 0xfd) };
+            s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, if dark { Color32::from_gray(0x50) } else { Color32::from_gray(205) });
+            s.visuals.widgets.active.weak_bg_fill = select_bg();
+            if dark {
+                // egui's dark text is quite dim; file names should read clearly.
+                s.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(0xdc);
+                s.visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(0xe6);
+            }
+            s.visuals.window_corner_radius = CornerRadius::same(6);
+            s.visuals.menu_corner_radius = CornerRadius::same(4);
+            for w in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active, &mut s.visuals.widgets.noninteractive] {
+                w.corner_radius = CornerRadius::same(3);
+            }
+            s.spacing.button_padding = Vec2::new(8.0, 4.0);
+            s.spacing.interact_size.y = 24.0;
+            // File-manager behaviour: clicks on rows select rows, not label text.
+            s.interaction.selectable_labels = false;
+        });
+    }
+    ctx.set_theme(match pref {
+        store::Appearance::System => egui::ThemePreference::System,
+        store::Appearance::Light => egui::ThemePreference::Light,
+        store::Appearance::Dark => egui::ThemePreference::Dark,
     });
+    icons::pal::set_dark(ctx.theme() == egui::Theme::Dark);
 }
 
 fn entry_url(bm: &Bookmark, path: &str) -> String {
@@ -3097,7 +3128,7 @@ fn entry_url(bm: &Bookmark, path: &str) -> String {
 
 fn protocol_color(p: Protocol) -> Color32 {
     match p {
-        Protocol::Sftp => Color32::from_rgb(0x1b, 0x24, 0x33),
+        Protocol::Sftp => Color32::from_rgb(0x3b, 0x4a, 0x63),
         Protocol::Ftp | Protocol::Ftps => Color32::from_rgb(0x2b, 0x6c, 0xb0),
         Protocol::WebDav | Protocol::WebDavs => Color32::from_rgb(0x6b, 0x46, 0xc1),
         Protocol::S3 => Color32::from_rgb(0xdd, 0x6b, 0x20),
@@ -3109,13 +3140,29 @@ fn protocol_color(p: Protocol) -> Color32 {
 
 fn local_target(job: &Job) -> Option<PathBuf> {
     match job {
-        Job::Download { remote, local_dir, exact, .. } => Some(exact.clone().unwrap_or_else(|| local_dir.join(file_name(remote)))),
+        Job::Download { remote, local_dir, exact, .. } => Some(exact.clone().unwrap_or_else(|| local_dir.join(local_name(&file_name(remote))))),
         Job::Upload { local, .. } => Some(local.clone()),
     }
 }
 
 fn open_path(p: &std::path::Path) {
-    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+    #[cfg(windows)]
+    {
+        // ShellExecute opens the file with its associated program, like a double-click.
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let verb = wide(std::ffi::OsStr::new("open"));
+        let file = wide(p.as_os_str());
+        unsafe {
+            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+    }
 }
 
 fn is_auth_error(low: &str) -> bool {

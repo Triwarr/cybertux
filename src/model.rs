@@ -318,8 +318,60 @@ pub fn file_name(p: &str) -> String {
     p.rsplit('/').next().unwrap_or("").to_string()
 }
 
+/// A server file name made safe to use as one local file name: never a path
+/// separator, never `.`/`..`, and on Windows none of the characters or device
+/// names Windows forbids (they become `_`).
+pub fn local_name(name: &str) -> String {
+    let bad = |c: char| c == '/' || c == '\0' || (cfg!(windows) && (c < ' ' || matches!(c, '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')));
+    let mut s: String = name.chars().map(|c| if bad(c) { '_' } else { c }).collect();
+    if cfg!(windows) {
+        // Windows silently drops trailing dots and spaces ("a." would become "a").
+        let keep = s.trim_end_matches(['.', ' ']).len();
+        let tail = s.len() - keep;
+        s.truncate(keep);
+        s.push_str(&"_".repeat(tail));
+        let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+        if reserved {
+            s.insert(0, '_');
+        }
+    }
+    if s.is_empty() || s == "." || s == ".." {
+        s = format!("_{s}");
+    }
+    s
+}
+
+/// A server-relative path (`a/b/c`) as a safe local relative path.
+pub fn local_rel(rel: &str) -> std::path::PathBuf {
+    rel.split('/').filter(|c| !c.is_empty()).map(local_name).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_names_are_safe() {
+        assert_eq!(local_name("report.pdf"), "report.pdf");
+        assert_eq!(local_name(".."), "_..");
+        assert_eq!(local_name("."), "_.");
+        assert_eq!(local_name(""), "_");
+        assert_eq!(local_name("a/b"), "a_b");
+        let p = local_rel("dir/../x/./y");
+        assert!(p.components().all(|c| matches!(c, std::path::Component::Normal(_))), "{p:?}");
+        if cfg!(windows) {
+            assert_eq!(local_name("..\\..\\evil.exe"), ".._.._evil.exe");
+            assert_eq!(local_name("a:b?c*.txt"), "a_b_c_.txt");
+            assert_eq!(local_name("con.txt"), "_con.txt");
+            assert_eq!(local_name("COM1"), "_COM1");
+            assert_eq!(local_name("name. "), "name__");
+            assert_eq!(local_name("COM10"), "COM10");
+        } else {
+            assert_eq!(local_name("a:b?c*.txt"), "a:b?c*.txt");
+            assert_eq!(local_name("..\\evil"), "..\\evil");
+        }
+    }
+
     use super::*;
 
     #[test]

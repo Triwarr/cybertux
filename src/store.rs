@@ -17,6 +17,28 @@ pub struct Settings {
     /// What to do when a file already exists at the destination.
     #[serde(default)]
     pub overwrite: OverwriteMode,
+    /// Light / dark theme.
+    #[serde(default)]
+    pub appearance: Appearance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Appearance {
+    /// Follow the desktop's light/dark setting.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::System => "Same as system",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -48,6 +70,7 @@ impl Default for Settings {
             show_hidden: false,
             confirm_delete: true,
             overwrite: OverwriteMode::Overwrite,
+            appearance: Appearance::System,
         }
     }
 }
@@ -58,7 +81,25 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Portable mode: a file named `portable.txt` next to the program keeps all
+/// settings, bookmarks and history in a `data` folder beside it (for USB sticks).
+/// Passwords stay in the system keyring / Windows Credential Manager.
+pub fn portable_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        dir.join("portable.txt").is_file().then(|| dir.join("data"))
+    })
+    .clone()
+}
+
 pub fn config_dir() -> PathBuf {
+    if let Some(p) = portable_dir() {
+        let dir = p.join("config");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let dir = directories::ProjectDirs::from("io", "cybertux", "cybertux")
         .map(|p| p.config_dir().to_path_buf())
         .unwrap_or_else(|| dirs_home().join(".config/cybertux"));
@@ -67,6 +108,11 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn cache_dir() -> PathBuf {
+    if let Some(p) = portable_dir() {
+        let dir = p.join("cache");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let dir = directories::ProjectDirs::from("io", "cybertux", "cybertux")
         .map(|p| p.cache_dir().to_path_buf())
         .unwrap_or_else(|| std::env::temp_dir().join("cybertux"));

@@ -1,8 +1,11 @@
 [package]
 name = "cybertux"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
-description = "A native Linux file transfer client for SFTP, FTP, WebDAV, S3 and more"
+description = "A native file transfer client for Linux and Windows: SFTP, FTP, WebDAV, S3 and more"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Triwarr/cybertux"
+authors = ["Triwarr"]
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence"] }
@@ -11,8 +14,6 @@ egui_extras = "0.38"
 opendal = { version = "0.59.5", features = ["services-s3", "services-azblob", "services-gcs", "services-b2", "services-fs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "macros", "sync"] }
 futures = "0.3"
-x11-dl = "2.21"
-winit = { version = "0.30", default-features = false, features = ["x11"] }
 raw-window-handle = "0.6"
 russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
 russh-sftp = "4"
@@ -27,16 +28,28 @@ reqsign-aws-v4 = "3.5"
 reqsign-azure-storage = "3.3"
 reqsign-google = "3.4"
 reqsign-file-read-tokio = "3.0"
-keyring = { version = "3.6", features = ["linux-native-sync-persistent", "crypto-rust"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
 directories = "6"
 uuid = { version = "1", features = ["v4", "serde"] }
 anyhow = "1"
 humansize = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 chrono = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11-dl = "2.21"
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+keyring = { version = "3.6", features = ["linux-native-sync-persistent", "crypto-rust"] }
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+rfd = { version = "0.18", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Console"] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 lto = "thin"
