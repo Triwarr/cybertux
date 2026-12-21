@@ -32,8 +32,10 @@ jobs:
         run: cargo build --release --locked
       - name: Self-test against local FTP, WebDAV and S3 servers
         run: |
-          pip install pyftpdlib wsgidav cheroot "moto[server]"
-          python3 packaging/ci/test_servers.py "$RUNNER_TEMP/srv" &
+          # Own virtualenv: the runner's system pyOpenSSL clashes with moto's cryptography.
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pyftpdlib wsgidav cheroot "moto[server]"
+          "$RUNNER_TEMP/venv/bin/python" packaging/ci/test_servers.py "$RUNNER_TEMP/srv" &
           sleep 10
           curl -sf -X PUT http://127.0.0.1:5000/cbtest
           B=target/release/cybertux
@@ -86,7 +88,8 @@ jobs:
             if ($p.ExitCode -ne 0) { throw "cybertux $a failed with exit code $($p.ExitCode)" }
           }
           Run-CyberTux @("--version")
-          Run-CyberTux @("--selftest", "ftp://ftpuser@127.0.0.1:2121", "Ftp!pass")
+          # The test FTP server runs on Windows, which can't store Unix permissions: nochmod=1.
+          Run-CyberTux @("--selftest", "ftp://ftpuser@127.0.0.1:2121", "Ftp!pass", "nochmod=1")
           Run-CyberTux @("--selftest", "http://davuser@127.0.0.1:8080/", "Dav!pass")
           Run-CyberTux @("--selftest", "s3://cbtest", "SK", "user=AK", "endpoint=http://127.0.0.1:5000", "region=us-east-1")
       - name: Package portable zip

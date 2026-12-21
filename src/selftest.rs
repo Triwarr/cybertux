@@ -8,6 +8,9 @@ use std::sync::atomic::Ordering;
 
 pub async fn run(url: &str, secret: Option<String>, extra: &[(String, String)]) -> Result<()> {
     let mut bm = parse_quick_connect(url).context("bad url")?;
+    // nochmod=1: the server can't store Unix permissions (e.g. it runs on Windows),
+    // so only check that the request is accepted.
+    let check_chmod = !extra.iter().any(|(k, v)| k == "nochmod" && v == "1");
     for (k, v) in extra {
         match k.as_str() {
             "auth" => bm.ssh_auth = match v.as_str() { "key" => crate::model::SshAuth::PrivateKey, "agent" => crate::model::SshAuth::Agent, _ => crate::model::SshAuth::Password },
@@ -76,10 +79,10 @@ pub async fn run(url: &str, secret: Option<String>, extra: &[(String, String)]) 
         remote.chmod(&join_path(&base, "renamed.bin"), 0o600).await.context("chmod")?;
         let list = remote.list(&base).await?;
         let perm = list.iter().find(|e| e.name == "renamed.bin").and_then(|e| e.permissions);
-        if perm != Some(0o600) {
+        if check_chmod && perm != Some(0o600) {
             bail!("chmod not applied: {perm:?}");
         }
-        println!("chmod ok");
+        println!("{}", if check_chmod { "chmod ok" } else { "chmod accepted (not checked)" });
     }
 
     // Folder upload + walk + folder download via the transfer engine paths.
