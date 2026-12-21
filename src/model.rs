@@ -353,8 +353,9 @@ mod tests {
     #[test]
     fn local_names_are_safe() {
         assert_eq!(local_name("report.pdf"), "report.pdf");
-        assert_eq!(local_name(".."), "_..");
-        assert_eq!(local_name("."), "_.");
+        // Windows can't store names ending in dots, so there they become underscores.
+        assert_eq!(local_name(".."), if cfg!(windows) { "__" } else { "_.." });
+        assert_eq!(local_name("."), if cfg!(windows) { "_" } else { "_." });
         assert_eq!(local_name(""), "_");
         assert_eq!(local_name("a/b"), "a_b");
         let p = local_rel("dir/../x/./y");
