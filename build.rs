@@ -7,7 +7,7 @@ fn main() {
         res.set("ProductName", "CyberTux");
         res.set("FileDescription", "CyberTux file transfer client");
         res.set("CompanyName", "Triwarr");
-        res.set("LegalCopyright", "Copyright (c) 2026 Triwarr. GNU GPL v3 or later.");
+        res.set("LegalCopyright", "Copyright (c) 2026 Triwar Design. GNU GPL v3 or later.");
         if let Err(e) = res.compile() {
             println!("cargo:warning=could not embed the Windows icon: {e}");
         }
