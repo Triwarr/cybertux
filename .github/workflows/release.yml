@@ -1,7 +1,9 @@
 name: Build and release
 
 # Every push builds Linux and Windows downloads (kept as workflow artifacts).
-# Pushing a version tag (v1.2.3) also publishes them as a GitHub release.
+# They are published as a GitHub release when a version tag (v1.2.3) is pushed, or when the
+# message of a commit on main contains "[release]": then the tag is made from the version in
+# Cargo.toml.
 on:
   push:
     branches: [main]
@@ -125,6 +127,41 @@ jobs:
           Start-Sleep -Seconds 5
           if (Test-Path "$dir\CyberTux.exe") { throw "uninstaller left CyberTux.exe behind" }
           Write-Output "installer, program and uninstaller OK"
+      # What the program looks like on Windows. The build machine has no graphics card, so
+      # Mesa's software OpenGL goes next to a copy of the program.
+      - name: Take a picture of the window
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          $dir = "$env:RUNNER_TEMP\window"
+          New-Item -ItemType Directory -Force "$dir\data\config", "$dir\Website\images" | Out-Null
+          Copy-Item target\release\cybertux.exe "$dir\CyberTux.exe"
+          Copy-Item packaging\windows\portable.txt "$dir\portable.txt"
+          Set-Content "$dir\Website\index.html" "<h1>Hello</h1>"
+          Set-Content "$dir\Website\日本語.txt" "x"
+          $local = "$dir\Website".Replace("\", "\\")
+          Set-Content "$dir\data\config\settings.json" "{`"download_dir`":`"$local`",`"max_parallel_transfers`":3,`"show_hidden`":false,`"confirm_delete`":true,`"local_pane`":true,`"local_dir`":`"$local`"}"
+          gh release download --repo pal1000/mesa-dist-win --pattern "mesa3d-*-release-msvc.7z" --dir "$env:RUNNER_TEMP\mesa"
+          7z x (Get-ChildItem "$env:RUNNER_TEMP\mesa\*.7z")[0].FullName "-o$env:RUNNER_TEMP\mesa" -y | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\mesa\x64\opengl32.dll", "$env:RUNNER_TEMP\mesa\x64\libgallium_wgl.dll" $dir
+          $p = Start-Process "$dir\CyberTux.exe" -ArgumentList "ftp://ftpuser:Ftp%21pass@127.0.0.1:2121" -PassThru
+          Start-Sleep -Seconds 15
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\windows-window.png")
+          if ($p.HasExited) { throw "the program closed by itself (exit code $($p.ExitCode))" }
+          $p.CloseMainWindow() | Out-Null
+          if (-not $p.WaitForExit(15000)) { $p.Kill(); throw "the program didn't close" }
+          Write-Output "window opened and closed OK"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-window
+          path: windows-window.png
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -134,20 +171,31 @@ jobs:
 
   release:
     name: Publish release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]'))
     needs: [linux, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$V" ] && { echo "The tag $GITHUB_REF_NAME doesn't match version $V"; exit 1; }
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           path: out
+          pattern: "{linux,windows}"
           merge-multiple: true
       - name: Checksums
         run: cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
-          name: CyberTux ${{ github.ref_name }}
+          name: CyberTux ${{ steps.version.outputs.tag }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           body_path: packaging/RELEASE_NOTES.md
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(steps.version.outputs.tag, '-') }}
           files: out/*

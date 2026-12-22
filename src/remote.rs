@@ -1,38 +1,178 @@
-//! A single interface over all protocols: SFTP (russh), FTP/FTPS (suppaftp), WebDAV (reqwest)
-//! and cloud storage (bucket handling in cloud.rs, objects via OpenDAL).
+//! A single interface over all protocols: SFTP (russh), FTP/FTPS, WebDAV (reqwest) and cloud
+//! storage (bucket handling in cloud.rs, objects via OpenDAL).
 
-use crate::model::{file_name, join_path, norm_path, Bookmark, Protocol, RemoteEntry};
 use crate::cloud::CloudRemote;
+use crate::files;
 use crate::ftp::FtpRemote;
-use crate::webdav::DavRemote;
+use crate::limits;
+use crate::model::{file_name, join_path, norm_path, parent_path, Bookmark, Protocol, RemoteEntry};
+use crate::net::{is_connection_error, lost, plain};
+use crate::objects::is_bucket;
+use crate::resume;
 use crate::sftp::{self, SftpRemote};
+use crate::webdav::DavRemote;
 use anyhow::{anyhow, bail, Context, Result};
-use futures::{StreamExt, TryStreamExt};
-use opendal::{EntryMode, Operator};
+use futures::StreamExt;
 use russh::keys::PublicKey;
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const CHUNK: usize = 256 * 1024;
 
+/// Progress of a transfer. Each file in a folder transfer has its own, which also counts
+/// towards the progress of the whole.
 #[derive(Default)]
 pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     pub cancel: AtomicBool,
+    /// Part of `done` that didn't have to be transferred (already there when resuming).
+    pub skipped: AtomicU64,
+    /// Journal key of the unfinished file this transfer left behind, if any.
+    pub partial: std::sync::Mutex<Option<String>>,
+    pub whole: Option<Arc<Progress>>,
+    /// Stops together with the whole, but doesn't count towards it.
+    silent: bool,
+}
+
+/// How to copy a file.
+#[derive(Debug, Clone, Copy)]
+pub struct CopyOpts {
+    /// Give the copy the modification date of the original.
+    pub keep_dates: bool,
+    /// Continue an unfinished copy of the same file.
+    pub resume: bool,
+    /// Upload to a temporary name, and rename the file when it's complete.
+    pub temp: bool,
+}
+
+impl Default for CopyOpts {
+    fn default() -> Self {
+        CopyOpts { keep_dates: false, resume: false, temp: true }
+    }
 }
 
 impl Progress {
+    /// Progress of one file that is part of `whole`.
+    pub fn part_of(whole: &Arc<Progress>) -> Progress {
+        Progress { whole: Some(whole.clone()), ..Default::default() }
+    }
+    pub fn silent_part_of(whole: &Arc<Progress>) -> Progress {
+        Progress { silent: true, ..Progress::part_of(whole) }
+    }
+    fn counts_for(&self) -> Option<&Arc<Progress>> {
+        self.whole.as_ref().filter(|_| !self.silent)
+    }
     pub fn add(&self, n: u64) {
         self.done.fetch_add(n, Ordering::Relaxed);
+        if let Some(w) = self.counts_for() {
+            w.add(n);
+        }
     }
     pub fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.cancel.load(Ordering::Relaxed) || self.whole.as_ref().is_some_and(|w| w.cancelled())
+    }
+    /// Count bytes that are already there.
+    pub fn skip(&self, n: u64) {
+        self.done.fetch_add(n, Ordering::Relaxed);
+        self.skipped.fetch_add(n, Ordering::Relaxed);
+        if let Some(w) = self.counts_for() {
+            w.skip(n);
+        }
+    }
+    /// Start counting from zero again (a file or transfer is started over).
+    pub fn reset(&self) {
+        self.take_back(self.done.load(Ordering::Relaxed), self.skipped.load(Ordering::Relaxed));
+    }
+    fn take_back(&self, done: u64, skipped: u64) {
+        let sub = |a: &AtomicU64, n: u64| {
+            let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n)));
+        };
+        sub(&self.done, done);
+        sub(&self.skipped, skipped);
+        if let Some(w) = self.counts_for() {
+            w.take_back(done, skipped);
+        }
     }
 }
+
+/// Wait for the network, but give up when the transfer is stopped or nothing moves for
+/// `limit` seconds (a lost connection doesn't always give an error).
+pub async fn guard<T, E: Into<anyhow::Error>>(prog: &Progress, limit: u64, f: impl std::future::Future<Output = std::result::Result<T, E>>) -> Result<T> {
+    tokio::pin!(f);
+    let mut last = (prog.done.load(Ordering::Relaxed), std::time::Instant::now());
+    // Data that only goes into a buffer never has to wait: look before doing that too.
+    if prog.cancelled() {
+        bail!("Cancelled");
+    }
+    loop {
+        if let Ok(r) = tokio::time::timeout(std::time::Duration::from_millis(200), &mut f).await {
+            return r.map_err(Into::into);
+        }
+        if prog.cancelled() {
+            bail!("Cancelled");
+        }
+        let done = prog.done.load(Ordering::Relaxed);
+        if done != last.0 {
+            last = (done, std::time::Instant::now());
+        } else if last.1.elapsed().as_secs() >= limit {
+            return Err(lost(format!("Connection timed out: no data for {limit} seconds")));
+        }
+    }
+}
+
+/// Seconds without any data after which a transfer is considered stuck.
+pub const STALL: u64 = 90;
+
+/// What identifies the contents of a file on the server.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Version {
+    pub size: Option<u64>,
+    pub modified: Option<i64>,
+    /// How exact `modified` is, in seconds.
+    pub prec: u32,
+    /// What the server calls this version (ETag).
+    pub tag: String,
+}
+
+impl Version {
+    pub fn of(e: &RemoteEntry) -> Version {
+        Version { size: e.size, modified: e.modified, prec: e.prec, tag: String::new() }
+    }
+
+    /// Is this the same version, as far as both tell?
+    pub fn same(&self, o: &Version) -> bool {
+        let size = self.size == o.size || self.size.is_none() || o.size.is_none();
+        let tag = self.tag == o.tag || self.tag.is_empty() || o.tag.is_empty();
+        let date = match (self.modified, o.modified) {
+            // A listing can leave out the seconds.
+            (Some(a), Some(b)) => (a - b).abs() < self.prec.max(o.prec).max(1) as i64,
+            _ => true,
+        };
+        size && tag && date
+    }
+}
+
+/// Why sending a file failed.
+pub struct SendError {
+    /// Something may have been written (false: refused before that).
+    pub started: bool,
+    pub err: anyhow::Error,
+}
+
+/// The server can't continue in the middle of a file.
+#[derive(Debug)]
+pub struct NoResume;
+
+impl std::fmt::Display for NoResume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The server can't continue in the middle of a file")
+    }
+}
+
+impl std::error::Error for NoResume {}
 
 pub enum Remote {
     Sftp(SftpRemote),
@@ -43,15 +183,31 @@ pub enum Remote {
 
 pub type SharedRemote = Arc<Remote>;
 
-/// Build the OpenDAL path for an absolute remote path.
-fn dal(path: &str, dir: bool) -> String {
-    let p = norm_path(path);
-    let p = p.trim_start_matches('/');
-    if dir {
-        if p.is_empty() { "/".into() } else { format!("{p}/") }
-    } else {
-        p.to_string()
+fn in_use_error() -> anyhow::Error {
+    anyhow!("an item with this name already exists there")
+}
+
+/// A name that can't be part of a path: "..", or one with a slash in it (cloud storage and
+/// strange servers have those). It's shown, but nothing can be done with it.
+fn show_odd_name(e: &mut RemoteEntry, dir: &str) {
+    let name = e.name.clone();
+    if matches!(name.as_str(), "" | "." | "..") || name.contains(['/', '\0']) {
+        e.path = format!("{}/\0{}", dir.trim_end_matches('/'), name.replace('/', "\0"));
+        e.name = format!("‹{}›", name.replace(['/', '\0'], "∕"));
+        (e.is_dir, e.is_link) = (false, false);
     }
+}
+
+/// Whether nothing can be done with this item, because of its name.
+pub fn has_odd_name(path: &str) -> bool {
+    path.contains('\0')
+}
+
+fn usable(path: &str) -> Result<()> {
+    if has_odd_name(path) {
+        bail!("an item with a name like that can't be used here");
+    }
+    Ok(())
 }
 
 impl Remote {
@@ -68,7 +224,6 @@ impl Remote {
         if matches!(bm.protocol, Protocol::Ftp | Protocol::Ftps) {
             let r = FtpRemote::connect(bm, secret.as_deref()).await?;
             let start = initial(&r.home);
-            r.list(&start).await.map_err(|e| anyhow!("Could not open {start}: {e}"))?;
             return Ok((Remote::Ftp(r), start));
         }
         if matches!(bm.protocol, Protocol::WebDav | Protocol::WebDavs) {
@@ -78,209 +233,329 @@ impl Remote {
             return Ok((Remote::Dav(r), start));
         }
         let r = CloudRemote::new(bm, secret.as_deref())?;
+        r.reach().await?;
         let remote = Remote::Cloud(r);
         let start = initial("/");
         // Verify credentials/connectivity up front by listing the start directory.
         tokio::time::timeout(std::time::Duration::from_secs(30), remote.list(&start))
             .await
-            .map_err(|_| anyhow!("Connection timed out"))?
+            .map_err(|_| lost("Connection timed out"))?
             .map_err(|e| friendly_cloud_error(bm, e))?;
         Ok((remote, start))
     }
 
-    /// For cloud storage: the bucket operator and the path inside the bucket.
-    async fn cloud_split(c: &CloudRemote, path: &str) -> Result<(Operator, String)> {
-        let (bucket, inner) = CloudRemote::split(path).ok_or_else(|| anyhow!("Open a {} first: files can't be stored at the top level", c.bucket_word()))?;
-        Ok((c.op(&bucket).await?, inner))
-    }
-
-    /// Whether `path` is a bucket itself (`/name`).
-    fn is_bucket_path(path: &str) -> bool {
-        matches!(CloudRemote::split(path), Some((_, inner)) if inner == "/")
-    }
-
     pub async fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
         let mut v = self.list_raw(dir).await?;
-        v.retain(|e| !is_temp_name(&e.name));
+        v.retain(|e| !files::is_temp_name(&e.name));
         Ok(v)
     }
 
-    async fn list_raw(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
+    /// Like `list`, including CyberTux's own unfinished files.
+    pub async fn list_raw(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
+        usable(dir)?;
         let dir = norm_path(dir);
-        let mut out = Vec::new();
-        match self {
-            Remote::Sftp(r) => {
-                for e in r.sftp.read_dir(dir.clone()).await? {
-                    let name = e.file_name();
-                    if name == "." || name == ".." {
-                        continue;
-                    }
-                    let md = e.metadata();
-                    let path = join_path(&dir, &name);
-                    let mut is_dir = md.is_dir();
-                    if md.is_symlink() {
-                        // Follow symlinks so linked folders can be opened.
-                        if let Ok(t) = r.sftp.metadata(path.clone()).await {
-                            is_dir = t.is_dir();
-                        }
-                    }
-                    out.push(RemoteEntry {
-                        name,
-                        path,
-                        is_dir,
-                        size: if is_dir { None } else { md.size },
-                        modified: md.mtime.map(|t| t as i64),
-                        permissions: md.permissions.map(|p| p & 0o7777),
-                        is_link: md.is_symlink(),
-                    });
-                }
-            }
-            Remote::Ftp(f) => return f.list(&dir).await,
-            Remote::Dav(d) => return d.list(&dir).await,
-            Remote::Cloud(c) => {
-                if dir == "/" {
-                    return c.list_buckets().await;
-                }
-                let (op, inner) = Self::cloud_split(c, &dir).await?;
-                let base = dal(&inner, true);
-                let entries = op.list(&base).await?;
-                for e in entries {
-                    let p = e.path();
-                    if p == base || p.is_empty() || p == "/" {
-                        continue;
-                    }
-                    let md = e.metadata();
-                    let is_dir = md.mode() == EntryMode::DIR || p.ends_with('/');
-                    let name = e.name().trim_end_matches('/').to_string();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    out.push(RemoteEntry {
-                        path: join_path(&dir, &name),
-                        name,
-                        is_dir,
-                        size: if is_dir { None } else { Some(md.content_length()) },
-                        modified: md.last_modified().map(|t| t.into_inner().as_second()),
-                        permissions: None,
-                        is_link: false,
-                    });
-                }
-            }
+        let mut v = match self {
+            Remote::Sftp(r) => r.list(&dir).await,
+            Remote::Ftp(f) => f.list(&dir).await,
+            Remote::Dav(d) => d.list(&dir).await,
+            Remote::Cloud(c) => c.list_dir(&dir).await,
+        }?;
+        v.iter_mut().for_each(|e| show_odd_name(e, &dir));
+        Ok(v)
+    }
+
+    /// What's there with this name, if anything. For a link: what it points to. Not being
+    /// able to tell is an error.
+    pub async fn stat(&self, path: &str) -> Result<Option<RemoteEntry>> {
+        usable(path)?;
+        if norm_path(path) == "/" {
+            return Ok(Some(RemoteEntry { name: "/".into(), path: "/".into(), is_dir: true, size: None, modified: None, permissions: None, is_link: false, prec: 1 }));
         }
-        Ok(out)
+        match self {
+            Remote::Sftp(r) => r.stat(path).await,
+            Remote::Ftp(f) => f.stat(path).await,
+            Remote::Dav(d) => d.stat(path).await,
+            Remote::Cloud(c) => c.stat_object(path).await,
+        }
+    }
+
+    /// The version of a file there is now. None: no such file.
+    pub async fn version(&self, path: &str) -> Result<Option<Version>> {
+        usable(path)?;
+        match self {
+            Remote::Ftp(f) => f.version(path).await,
+            Remote::Dav(d) => d.version(path).await,
+            Remote::Cloud(c) => c.version(path).await,
+            Remote::Sftp(r) => Ok(r.stat(path).await?.filter(|e| !e.is_dir).map(|e| Version::of(&e))),
+        }
+    }
+
+    /// Whether a file has to be looked up before it can be downloaded.
+    pub fn needs_version(&self) -> bool {
+        matches!(self, Remote::Cloud(_))
+    }
+
+    pub async fn size(&self, path: &str) -> Result<Option<u64>> {
+        match self {
+            Remote::Ftp(f) => f.size(path).await,
+            _ => Ok(self.version(path).await?.and_then(|v| v.size)),
+        }
+    }
+
+    /// Is there something with this name? Not being able to tell is an error, never a "no":
+    /// a file could get overwritten because of it.
+    pub async fn in_use(&self, path: &str) -> Result<bool> {
+        usable(path)?;
+        match self {
+            Remote::Sftp(r) => r.in_use(path).await,
+            Remote::Ftp(f) => f.in_use(path).await,
+            Remote::Dav(d) => Ok(d.stat(path).await?.is_some()),
+            Remote::Cloud(c) if is_bucket(path) => Ok(c.stat_object(path).await?.is_some()),
+            Remote::Cloud(c) => c.object_exists(path).await,
+        }
     }
 
     pub async fn mkdir(&self, path: &str) -> Result<()> {
+        usable(path)?;
         match self {
-            Remote::Sftp(r) => r.sftp.create_dir(norm_path(path)).await?,
-            Remote::Ftp(f) => f.mkdir(path).await?,
-            Remote::Dav(d) => d.mkdir(path).await?,
-            Remote::Cloud(c) => {
-                if Self::is_bucket_path(path) {
-                    c.create_bucket(&crate::model::file_name(path)).await?;
-                } else {
-                    let (op, inner) = Self::cloud_split(c, path).await?;
-                    op.create_dir(&dal(&inner, true)).await?;
-                }
-            }
+            Remote::Sftp(r) => r.mkdir(path).await,
+            Remote::Ftp(f) => f.mkdir(path).await,
+            Remote::Dav(d) => d.mkdir(path).await,
+            Remote::Cloud(c) if is_bucket(path) => c.create_bucket(&file_name(path)).await,
+            Remote::Cloud(c) => c.make_dir(path).await,
+        }
+    }
+
+    /// Create an empty file. Never replaces another one.
+    pub async fn new_file(self: &Arc<Self>, path: &str) -> Result<()> {
+        use crate::upload::{Known, There, Upload};
+        usable(path)?;
+        let empty = crate::store::cache_dir().join(format!("new-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&empty, b"").context("Cannot make a temporary file")?;
+        let taken = |_: String| -> futures::future::BoxFuture<'_, Result<Option<String>>> { Box::pin(async { Ok(None) }) };
+        let up = Upload {
+            local: &empty,
+            to: norm_path(path),
+            known: Known::Nothing,
+            there: There::Keep,
+            opts: CopyOpts { keep_dates: false, resume: false, temp: true },
+            pick: &taken,
+            begun: &Default::default(),
+        };
+        let res = crate::upload::upload(self, up, &Arc::new(Progress::default())).await;
+        let _ = std::fs::remove_file(&empty);
+        if res?.to.is_none() {
+            return Err(in_use_error());
         }
         Ok(())
     }
 
+    /// Rename or move an item. Never replaces another one.
     pub async fn rename(&self, from: &str, to: &str, is_dir: bool) -> Result<()> {
-        match self {
-            Remote::Sftp(r) => r.sftp.rename(norm_path(from), norm_path(to)).await?,
-            Remote::Ftp(f) => f.rename(from, to).await?,
-            Remote::Dav(d) => d.rename(from, to, is_dir).await?,
-            Remote::Cloud(c) => {
-                if Self::is_bucket_path(from) {
-                    bail!("{}s can't be renamed", c.bucket_word());
-                }
-                let (from_bucket, _) = CloudRemote::split(from).unwrap_or_default();
-                let (to_bucket, _) = CloudRemote::split(to).ok_or_else(|| anyhow!("Can't move items to the top level"))?;
-                if from_bucket != to_bucket {
-                    bail!("Moving between {}s isn't supported. Download and upload instead.", c.bucket_word());
-                }
-                let (op, from_in) = Self::cloud_split(c, from).await?;
-                let (_, to_in) = Self::cloud_split(c, to).await?;
-                let cap = op.info().capability();
-                if cap.rename {
-                    op.rename(&dal(&from_in, is_dir), &dal(&to_in, is_dir)).await?
-                } else if !cap.copy {
-                    bail!("This server does not support renaming or moving");
-                } else if !is_dir {
-                    if op.exists(&dal(&to_in, false)).await.unwrap_or(false) {
-                        bail!("an item with this name already exists there");
-                    }
-                    copy_verified(&op, &dal(&from_in, false), &dal(&to_in, false)).await?;
-                    op.delete(&dal(&from_in, false)).await?;
+        usable(from)?;
+        usable(to)?;
+        let (from, to) = (norm_path(from), norm_path(to));
+        if from == to {
+            return Ok(());
+        }
+        // Readme.md → README.md: on many servers that's the same file, so the new name seems
+        // to be in use.
+        let only_case = from.to_lowercase() == to.to_lowercase();
+        let taken = match self {
+            Remote::Cloud(_) => false, // it looks for itself
+            _ if only_case => self.list_raw(&parent_path(&to)).await?.iter().any(|e| e.path == to),
+            Remote::Dav(_) => false,
+            _ => self.in_use(&to).await?,
+        };
+        if taken {
+            return Err(in_use_error());
+        }
+        let done = match self {
+            Remote::Sftp(r) if only_case => match r.rename(&from, &to).await {
+                Err(e) if !is_connection_error(&e) => r.rename_over(&from, &to).await?,
+                r => r.map(|_| true)?,
+            },
+            Remote::Sftp(r) => match r.rename(&from, &to).await {
+                Err(e) if !is_connection_error(&e) && r.in_use(&to).await? => false,
+                r => r.map(|_| true)?,
+            },
+            Remote::Ftp(f) => f.rename(&from, &to).await.map(|_| true)?,
+            Remote::Dav(d) if only_case => {
+                let between = join_path(&parent_path(&to), &files::temp_name(&file_name(&to)));
+                if !d.rename(&from, &between, is_dir, false).await? {
+                    false
+                } else if !matches!(d.rename(&between, &to, is_dir, false).await, Ok(true)) {
+                    d.rename(&between, &from, is_dir, false).await?;
+                    false
                 } else {
-                    // Object storage has no folders to rename: copy every object, then delete
-                    // exactly the objects that were copied. Anything added to the folder while
-                    // this runs is left alone, and a failed copy is undone, so nothing is lost.
-                    let files = self.walk(from).await?;
-                    let mut copied: Vec<(String, String)> = Vec::new();
-                    let mut dirs: Vec<(String, String)> = Vec::new();
-                    for (_, rel, size) in &files {
-                        let src = format!("{}/{}", from_in.trim_end_matches('/'), rel);
-                        let dst = format!("{}/{}", to_in.trim_end_matches('/'), rel);
-                        if size.is_some() {
-                            if let Err(e) = copy_verified(&op, &dal(&src, false), &dal(&dst, false)).await {
-                                for (_, d) in &copied {
-                                    let _ = op.delete(d).await;
-                                }
-                                return Err(e.context(format!("copying {rel} (the move was undone; nothing was deleted)")));
-                            }
-                            copied.push((dal(&src, false), dal(&dst, false)));
-                        } else {
-                            let _ = op.create_dir(&dal(&dst, true)).await;
-                            dirs.push((dal(&src, true), dal(&dst, true)));
-                        }
-                    }
-                    op.create_dir(&dal(&to_in, true)).await?;
-                    for (s, _) in &copied {
-                        op.delete(s).await.context("removing an original after copying")?;
-                    }
-                    for (s, _) in &dirs {
-                        let _ = op.delete(s).await;
-                    }
-                    // The folder marker itself (if it's now empty, the folder disappears).
-                    let _ = op.delete(&dal(&from_in, true)).await;
+                    true
                 }
             }
+            Remote::Dav(d) => d.rename(&from, &to, is_dir, false).await?,
+            Remote::Cloud(c) => c.move_object(&from, &to, is_dir).await?,
+        };
+        if done { Ok(()) } else { Err(in_use_error()) }
+    }
+
+    /// Give a file another name in the same folder, or put it back. False: that name is in
+    /// use.
+    pub async fn rename_new(&self, from: &str, to: &str) -> Result<bool> {
+        match self {
+            Remote::Dav(d) => d.rename(from, to, false, false).await,
+            Remote::Cloud(c) => c.move_object(from, to, false).await,
+            Remote::Ftp(f) => {
+                if f.in_use(to).await? {
+                    return Ok(false);
+                }
+                f.rename(from, to).await.map(|_| true)
+            }
+            Remote::Sftp(r) => {
+                if r.in_use(to).await? {
+                    return Ok(false);
+                }
+                // OpenSSH makes sure itself that nothing is replaced.
+                let Err(e) = r.rename(from, to).await else { return Ok(true) };
+                if is_connection_error(&e) {
+                    return Err(e);
+                }
+                if r.in_use(to).await? {
+                    return Ok(false);
+                }
+                if r.rename_over(from, to).await? { Ok(true) } else { Err(e) }
+            }
         }
-        Ok(())
+    }
+
+    /// Put a file in the place of another one, in one step. False: the server can't do that.
+    pub async fn rename_over(&self, from: &str, to: &str) -> Result<bool> {
+        let res = match self {
+            Remote::Sftp(r) => return r.rename_over(from, to).await,
+            Remote::Ftp(f) => f.rename(from, to).await,
+            Remote::Dav(d) => d.rename(from, to, false, true).await.map(|_| ()),
+            Remote::Cloud(_) => return Ok(false),
+        };
+        match res {
+            Ok(()) => Ok(true),
+            Err(e) if is_connection_error(&e) || crate::webdav::status_of(&e) == Some(reqwest::StatusCode::LOCKED) => Err(e),
+            Err(e) => {
+                crate::app::dbg_log(&format!("renaming over {to}: {e:#}"));
+                Ok(false)
+            }
+        }
+    }
+
+    /// Delete an unfinished file. Returns whether it's gone.
+    pub async fn remove_temp(&self, path: &str) -> bool {
+        let gone = async {
+            let res = match self {
+                Remote::Dav(d) => return d.remove_unfinished(path).await,
+                Remote::Sftp(r) => r.remove_file(path).await,
+                Remote::Ftp(f) => f.remove_file(path).await,
+                Remote::Cloud(c) => c.delete_object(path, false).await,
+            };
+            match res {
+                Ok(()) => true,
+                Err(e) if is_connection_error(&e) => false,
+                Err(_) => matches!(self.in_use(path).await, Ok(false)),
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), gone).await.unwrap_or(false)
+    }
+
+    /// The path of the file that a link leads to, if that can be found out.
+    pub async fn link_target(&self, path: &str) -> Result<Option<String>> {
+        let found = match self {
+            Remote::Sftp(r) => r.real_path(path).await.map(Some),
+            Remote::Ftp(f) => f.link_target(path).await,
+            _ => Ok(None),
+        };
+        match found {
+            Err(e) if is_connection_error(&e) => Err(e),
+            Err(_) => Ok(None),
+            Ok(p) => Ok(p.filter(|p| *p != norm_path(path))),
+        }
+    }
+
+    /// Files can't be given their name after uploading them here.
+    pub fn no_temp(&self) -> bool {
+        self.no_temp_flag().is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    pub fn set_no_temp(&self) {
+        if let Some(f) = self.no_temp_flag() {
+            f.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn no_temp_flag(&self) -> Option<&AtomicBool> {
+        match self {
+            Remote::Sftp(r) => Some(&r.no_temp),
+            Remote::Ftp(f) => Some(&f.no_temp),
+            Remote::Dav(d) => Some(&d.no_temp),
+            Remote::Cloud(_) => None,
+        }
+    }
+
+    /// The server takes care itself that a file is only replaced by a complete one.
+    pub fn replaces_safely(&self, path: &str) -> bool {
+        match self {
+            Remote::Dav(d) => d.replaces_safely(path),
+            Remote::Cloud(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Why an item can't be copied into `dest_dir`, if so.
+    pub fn cannot_copy(&self, from: &str, dest_dir: &str) -> Option<String> {
+        if has_odd_name(from) {
+            return Some("an item with a name like that can't be used here".into());
+        }
+        let Remote::Cloud(c) = self else { return None };
+        if is_bucket(from) {
+            return Some(format!("a {} can't be copied", c.bucket_word()));
+        }
+        (dest_dir == "/").then(|| format!("open a {} first: files can't be stored at the top level", c.bucket_word()))
     }
 
     /// Move items into `dest_dir` on this same connection. Never overwrites: items whose
-    /// name already exists there are skipped. Returns (moved count, skipped items + reason).
-    pub async fn move_items(&self, items: &[RemoteEntry], dest_dir: &str) -> Result<(usize, Vec<(String, String)>)> {
+    /// name is in use there are skipped. Returns (moved count, skipped items + reason).
+    pub async fn move_items(&self, items: &[RemoteEntry], dest_dir: &str) -> Result<(usize, Vec<(RemoteEntry, String)>)> {
         let dest_dir = norm_path(dest_dir);
-        let existing: std::collections::HashSet<String> = self.list(&dest_dir).await?.into_iter().map(|e| e.name).collect();
+        let mut names: HashSet<String> = self.list(&dest_dir).await?.into_iter().map(|e| e.name).collect();
         let mut moved = 0;
         let mut skipped = Vec::new();
+        let mut gone = false;
         for e in items {
+            let mut skip = |why: String| skipped.push((e.clone(), why));
+            if gone {
+                skip("the connection was lost".into());
+                continue;
+            }
+            if has_odd_name(&e.path) {
+                skip("an item with a name like that can't be used here".into());
+                continue;
+            }
             let from = norm_path(&e.path);
-            if crate::model::parent_path(&from) == dest_dir {
+            if parent_path(&from) == dest_dir {
                 continue; // already there
             }
             if e.is_dir && (dest_dir == from || dest_dir.starts_with(&format!("{from}/"))) {
-                skipped.push((e.name.clone(), "a folder can't be moved into itself".into()));
+                skip("a folder can't be moved into itself".into());
                 continue;
             }
-            if let Remote::Cloud(c) = self {
-                if Self::is_bucket_path(&from) {
-                    skipped.push((e.name.clone(), format!("{}s can't be moved", c.bucket_word())));
-                    continue;
-                }
-            }
-            if existing.contains(&e.name) {
-                skipped.push((e.name.clone(), "an item with this name already exists there".into()));
+            if names.contains(&e.name) {
+                skip(in_use_error().to_string());
                 continue;
             }
             match self.rename(&from, &join_path(&dest_dir, &e.name), e.is_dir && !e.is_link).await {
-                Ok(()) => moved += 1,
-                Err(err) => skipped.push((e.name.clone(), format!("{err:#}"))),
+                Ok(()) => {
+                    moved += 1;
+                    names.insert(e.name.clone());
+                }
+                Err(err) => {
+                    gone = is_connection_error(&err);
+                    skip(plain(&err));
+                }
             }
         }
         Ok((moved, skipped))
@@ -289,56 +564,58 @@ impl Remote {
     /// Delete a file, or a folder with everything inside it. A symbolic link is removed
     /// as a link: the folder it points to is never touched.
     pub async fn delete(&self, path: &str, is_dir: bool, is_link: bool) -> Result<()> {
+        usable(path)?;
+        if norm_path(path) == "/" {
+            bail!("this can't be deleted");
+        }
         match self {
             Remote::Sftp(r) => {
-                // Check the path itself (lstat), not what it points to.
-                let link = is_link || r.sftp.symlink_metadata(norm_path(path)).await.map(|m| m.is_symlink()).unwrap_or(false);
-                if is_dir && !link {
-                    Box::pin(self.sftp_rmdir_recursive(r, norm_path(path))).await?;
-                } else {
-                    r.sftp.remove_file(norm_path(path)).await?;
-                }
+                // Check the path itself, not what it points to.
+                let folder = is_dir && !is_link && r.stat(path).await?.is_some_and(|e| e.is_dir && !e.is_link);
+                if folder { Box::pin(self.sftp_rmdir_recursive(r, norm_path(path))).await } else { r.remove_file(path).await }
             }
-            Remote::Dav(d) => d.delete(path, is_dir).await?,
-            Remote::Ftp(f) => {
-                if is_dir && !is_link {
-                    f.remove_dir_recursive(path).await?;
-                } else {
-                    f.remove_file(path).await?;
-                }
-            }
-            Remote::Cloud(c) => {
-                if Self::is_bucket_path(path) {
-                    c.delete_bucket(&crate::model::file_name(path)).await?;
-                } else {
-                    let (op, inner) = Self::cloud_split(c, path).await?;
-                    if is_dir {
-                        op.delete_with(&dal(&inner, true)).recursive(true).await?;
-                    } else {
-                        op.delete(&dal(&inner, false)).await?;
-                    }
-                }
-            }
+            Remote::Dav(d) => d.delete(path, is_dir).await,
+            Remote::Ftp(f) if is_dir && !is_link => f.remove_dir_recursive(path).await,
+            Remote::Ftp(f) => f.remove_file(path).await,
+            Remote::Cloud(c) if is_bucket(path) => c.delete_bucket(&file_name(path)).await,
+            Remote::Cloud(c) => c.delete_object(path, is_dir).await,
         }
-        Ok(())
     }
 
     async fn sftp_rmdir_recursive(&self, r: &SftpRemote, dir: String) -> Result<()> {
-        for e in r.sftp.read_dir(dir.clone()).await? {
-            let name = e.file_name();
-            if name == "." || name == ".." {
-                continue;
-            }
-            let p = join_path(&dir, &name);
-            let md = e.metadata();
-            if md.is_dir() && !md.is_symlink() {
-                Box::pin(self.sftp_rmdir_recursive(r, p)).await?;
+        for e in r.list(&dir).await.with_context(|| format!("Cannot open {dir}"))? {
+            if e.is_dir && !e.is_link {
+                Box::pin(self.sftp_rmdir_recursive(r, e.path)).await?;
             } else {
-                r.sftp.remove_file(p).await?;
+                r.remove_file(&e.path).await.with_context(|| format!("Cannot delete {}", e.path))?;
             }
         }
-        r.sftp.remove_dir(dir).await?;
-        Ok(())
+        r.remove_dir(&dir).await.with_context(|| format!("Cannot delete the folder {dir}"))
+    }
+
+    /// Remove a folder only if nothing is left in it.
+    pub async fn remove_dir_if_empty(&self, path: &str) -> Result<bool> {
+        if !self.list_raw(path).await?.is_empty() {
+            return Ok(false);
+        }
+        match self {
+            Remote::Sftp(r) => r.remove_dir(path).await?,
+            Remote::Ftp(f) => f.remove_dir(path).await?,
+            Remote::Dav(d) => d.delete(path, true).await?,
+            Remote::Cloud(c) => c.remove_empty_dir(path).await?,
+        }
+        Ok(true)
+    }
+
+    /// Whether links can be made that work without logging in.
+    pub fn signs_urls(&self) -> bool {
+        matches!(self, Remote::Cloud(_))
+    }
+
+    pub async fn signed_url(&self, path: &str, valid: std::time::Duration) -> Result<String> {
+        usable(path)?;
+        let Remote::Cloud(c) = self else { bail!("Only cloud storage has such links") };
+        c.signed(path, valid).await
     }
 
     pub fn supports_permissions(&self) -> bool {
@@ -346,368 +623,237 @@ impl Remote {
     }
 
     pub async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
+        usable(path)?;
         match self {
-            Remote::Sftp(r) => {
-                let attrs = FileAttributes { permissions: Some(mode & 0o7777), ..FileAttributes::empty() };
-                r.sftp.set_metadata(norm_path(path), attrs).await?;
-                Ok(())
-            }
+            Remote::Sftp(r) => r.chmod(path, mode).await,
             Remote::Ftp(f) => f.chmod(path, mode).await,
             Remote::Dav(_) => bail!("WebDAV does not support Unix permissions"),
             Remote::Cloud(_) => bail!("Permissions are only supported over SFTP and FTP"),
         }
     }
 
-    /// All files under a remote folder: (absolute path, relative path, size). Empty dirs listed with size None.
+    /// Identifies the server and account, to recognise unfinished transfers.
+    pub fn server_id(&self) -> String {
+        match self {
+            Remote::Sftp(r) => r.id.clone(),
+            Remote::Ftp(f) => f.id(),
+            Remote::Dav(d) => d.id(),
+            Remote::Cloud(c) => c.id(),
+        }
+    }
+
+    /// A working connection to the same server: this one, or a new one when SSH has dropped.
+    /// (FTP, WebDAV and cloud storage reconnect by themselves.) With `check`, a connection
+    /// that looks open but doesn't answer is replaced too.
+    pub async fn fresh(self: &Arc<Self>, check: bool) -> Result<SharedRemote> {
+        let Remote::Sftp(r) = &**self else { return Ok(self.clone()) };
+        async fn alive(r: &SftpRemote, check: bool) -> bool {
+            !r.is_closed() && (!check || r.answers().await)
+        }
+        let mut next = r.successor.lock().await;
+        if let Some(n) = &*next {
+            if let Remote::Sftp(nr) = &**n {
+                if alive(nr, check).await {
+                    return Ok(n.clone());
+                }
+            }
+        } else if alive(r, check).await {
+            return Ok(self.clone());
+        }
+        crate::app::dbg_log("SSH connection lost: reconnecting");
+        let n: SharedRemote = Arc::new(Remote::Sftp(r.reconnect().await.context("Could not reconnect")?));
+        *next = Some(n.clone());
+        Ok(n)
+    }
+
+    /// Close connections that aren't being used. If they're needed again after all, there
+    /// will be new ones.
+    pub async fn hang_up(&self) {
+        match self {
+            Remote::Sftp(r) => {
+                r.close().await;
+                if let Some(n) = &*r.successor.lock().await {
+                    if let Remote::Sftp(n) = &**n {
+                        n.close().await;
+                    }
+                }
+            }
+            Remote::Ftp(f) => f.close_idle(),
+            _ => {}
+        }
+    }
+
+    /// Delete what earlier uploads left here that won't be continued.
+    pub async fn clean_leftovers(self: &Arc<Self>) {
+        for k in resume::leftovers(&self.server_id()) {
+            crate::upload::clean_up(self, &k).await;
+        }
+    }
+
+    /// Delete what a stopped transfer left behind (when it's removed from the list).
+    pub async fn discard_partial(self: &Arc<Self>, key: &str) {
+        if !resume::is_upload(key) {
+            return crate::download::discard(key);
+        }
+        if let Ok(r) = self.fresh(false).await {
+            crate::upload::clean_up(&r, key).await;
+        }
+    }
+
+    /// Visit a folder and its subfolders. `on` gets each folder's listing (or the error) and
+    /// returns the subfolders to visit next; see `subfolders`.
+    pub async fn crawl(
+        self: &Arc<Self>,
+        root: &str,
+        cancel: &AtomicBool,
+        mut on: impl FnMut(&str, Result<Vec<RemoteEntry>>) -> Result<Vec<String>>,
+    ) -> Result<()> {
+        // FTP servers often allow only a few connections per user, so go one by one there.
+        let width = if matches!(**self, Remote::Ftp(_)) { 1 } else { 4 };
+        let mut todo = vec![norm_path(root)];
+        let mut running = futures::stream::FuturesUnordered::new();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Cancelled");
+            }
+            while running.len() < width {
+                let Some(dir) = todo.pop() else { break };
+                let me = self.clone();
+                running.push(async move {
+                    let r = me.list(&dir).await;
+                    (dir, r)
+                });
+            }
+            if running.is_empty() {
+                return Ok(());
+            }
+            // Wake up now and then so Stop doesn't have to wait for a slow server.
+            if let Ok(Some((dir, r))) = tokio::time::timeout(std::time::Duration::from_millis(200), running.next()).await {
+                let mut dirs = on(&dir, r)?;
+                dirs.reverse();
+                todo.extend(dirs);
+            }
+        }
+    }
+
+    /// Whether uploaded files keep the modification date they had (as far as is known).
+    pub fn keeps_dates(&self) -> bool {
+        match self {
+            Remote::Sftp(r) => !r.no_dates.load(Ordering::Relaxed),
+            Remote::Ftp(f) => f.keeps_dates(),
+            Remote::Dav(d) => d.keeps_dates(),
+            Remote::Cloud(_) => false,
+        }
+    }
+
+    /// Before comparing dates: find out how the server tells the time, if it doesn't say.
+    pub async fn learn_clock(&self, dir: &str) {
+        if let Remote::Ftp(f) = self {
+            f.measure_clock(dir).await;
+        }
+    }
+
+    /// How far dates may be off, in seconds, because the server's time zone isn't known.
+    pub fn date_doubt(&self) -> i64 {
+        match self {
+            Remote::Ftp(f) if !f.clock_known() => 14 * 3600,
+            _ => 0,
+        }
+    }
+
+    /// The exact modification date, for servers whose listings are imprecise (FTP).
+    pub async fn exact_modified(&self, path: &str) -> Option<i64> {
+        match self {
+            Remote::Ftp(f) => f.mdtm(path).await.ok().flatten(),
+            _ => None,
+        }
+    }
+
+    /// Receive (the rest of) a file, of this version as far as the server can tell.
+    pub async fn fetch(&self, remote: &str, out: &mut tokio::fs::File, offset: u64, v: &Version, prog: &Progress) -> Result<()> {
+        usable(remote)?;
+        match self {
+            Remote::Ftp(f) => f.fetch(remote, out, offset, prog).await,
+            Remote::Dav(d) => d.fetch(remote, out, offset, prog).await,
+            Remote::Cloud(c) => c.fetch(remote, out, offset, v, prog).await,
+            Remote::Sftp(r) => {
+                let mut f = guard(prog, STALL, r.open(remote)).await?;
+                if offset > 0 {
+                    f.seek(std::io::SeekFrom::Start(offset)).await?;
+                }
+                let mut buf = vec![0u8; CHUNK];
+                loop {
+                    if prog.cancelled() {
+                        bail!("Cancelled");
+                    }
+                    let piece = limits::DOWNLOAD.piece(CHUNK);
+                    let n = guard(prog, STALL, f.read(&mut buf[..piece])).await?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    limits::DOWNLOAD.wait(n, prog).await;
+                    out.write_all(&buf[..n]).await.context("Cannot write the file")?;
+                    prog.add(n as u64);
+                }
+            }
+        }
+    }
+
+    /// Plain upload and download, for one-off things.
+    pub async fn upload(self: &Arc<Self>, local: &std::path::Path, to: &str, prog: &Arc<Progress>) -> Result<()> {
+        crate::upload::simple(self, local, to, prog).await
+    }
+
+    pub async fn download(self: &Arc<Self>, remote: &str, to: &std::path::Path, prog: &Progress) -> Result<()> {
+        crate::download::simple(self, remote, to, prog).await
+    }
+
+    /// Whether the server makes copies by itself, or they go through this computer.
+    pub async fn copies_by_itself(&self) -> bool {
+        match self {
+            Remote::Sftp(r) => r.copies_files().await,
+            Remote::Ftp(_) => false,
+            Remote::Dav(_) | Remote::Cloud(_) => true,
+        }
+    }
+
+    /// All files under a remote folder: (absolute path, relative path, size). Empty dirs
+    /// listed with size None. For the self-tests.
     pub async fn walk(&self, root: &str) -> Result<Vec<(String, String, Option<u64>)>> {
         let root = norm_path(root);
         let mut out = Vec::new();
         let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
             let entries = self.list(&dir).await?;
-            let rel_dir = dir[root.len()..].trim_start_matches('/').to_string();
             if entries.is_empty() {
-                out.push((dir.clone(), rel_dir.clone(), None));
+                out.push((dir.clone(), crate::sync::rel_to(&root, &dir), None));
             }
             for e in entries {
                 if e.is_dir && e.is_link {
-                    // Linked folders are skipped: following them can loop forever (`up -> ..`)
-                    // or pull in files from outside the folder being transferred.
+                    // Following these can loop forever (`up -> ..`), or lead outside.
                     continue;
                 }
                 if e.is_dir {
                     stack.push(e.path);
                 } else {
-                    let rel = e.path[root.len()..].trim_start_matches('/').to_string();
+                    let rel = crate::sync::rel_to(&root, &e.path);
                     out.push((e.path, rel, Some(e.size.unwrap_or(0))));
                 }
             }
         }
         Ok(out)
     }
-
-    pub async fn download(&self, remote: &str, local: &Path, prog: &Progress) -> Result<()> {
-        if let Some(parent) = local.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let part = part_path(local);
-        let res = self.download_inner(remote, &part, prog).await;
-        match res {
-            Ok(()) => {
-                tokio::fs::rename(&part, local).await?;
-                Ok(())
-            }
-            Err(e) => {
-                crate::app::dbg_log("download failed/cancelled: removing partial file");
-                let _ = tokio::fs::remove_file(&part).await;
-                crate::app::dbg_log("partial file removed");
-                Err(e)
-            }
-        }
-    }
-
-    async fn download_inner(&self, remote: &str, local: &Path, prog: &Progress) -> Result<()> {
-        let mut out = tokio::fs::File::create(local)
-            .await
-            .with_context(|| format!("Cannot write {}", local.display()))?;
-        match self {
-            Remote::Sftp(r) => {
-                let mut f = r.sftp.open(norm_path(remote)).await?;
-                let mut buf = vec![0u8; CHUNK];
-                loop {
-                    if prog.cancelled() {
-                        bail!("Cancelled");
-                    }
-                    let n = f.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    out.write_all(&buf[..n]).await?;
-                    prog.add(n as u64);
-                }
-            }
-            Remote::Ftp(f) => f.download(remote, &mut out, prog).await?,
-            Remote::Dav(d) => d.download(remote, &mut out, prog).await?,
-            Remote::Cloud(c) => {
-                let (op, inner) = Self::cloud_split(c, remote).await?;
-                let rpath = dal(&inner, false);
-                let rd = op.reader_with(&rpath).chunk(8 * 1024 * 1024).concurrent(4);
-                let mut stream = rd.await?.into_bytes_stream(..).await?;
-                while let Some(chunk) = stream.next().await {
-                    if prog.cancelled() {
-                        bail!("Cancelled");
-                    }
-                    let chunk = chunk?;
-                    out.write_all(&chunk).await?;
-                    prog.add(chunk.len() as u64);
-                }
-            }
-        }
-        out.flush().await?;
-        Ok(())
-    }
-
-    pub async fn upload(&self, local: &Path, remote: &str, prog: &Arc<Progress>) -> Result<()> {
-        let mut file = tokio::fs::File::open(local)
-            .await
-            .with_context(|| format!("Cannot read {}", local.display()))?;
-        match self {
-            Remote::Sftp(r) => {
-                drop(file);
-                sftp_upload(r, local, &norm_path(remote), prog).await?;
-            }
-            Remote::Ftp(f) => {
-                drop(file);
-                f.upload(local, remote, prog).await?;
-            }
-            Remote::Dav(d) => {
-                drop(file);
-                d.upload(local, remote, prog).await?;
-            }
-            Remote::Cloud(c) => {
-                let (op, inner) = Self::cloud_split(c, remote).await?;
-                let wpath = dal(&inner, false);
-                let size = 8 * 1024 * 1024;
-                let wr = op.writer_with(&wpath).chunk(size).concurrent(4);
-                let mut w = wr.await?;
-                let mut buf = vec![0u8; size];
-                loop {
-                    if prog.cancelled() {
-                        let _ = w.abort().await;
-                        bail!("Cancelled");
-                    }
-                    let n = read_full(&mut file, &mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    w.write(buf[..n].to_vec()).await?;
-                    prog.add(n as u64);
-                }
-                w.close().await?;
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn exists(&self, path: &str) -> bool {
-        match self {
-            Remote::Sftp(r) => r.sftp.try_exists(norm_path(path)).await.unwrap_or(false),
-            Remote::Ftp(f) => f.exists(path).await,
-            Remote::Dav(d) => d.exists(path).await,
-            Remote::Cloud(c) => {
-                if Self::is_bucket_path(path) {
-                    c.bucket_exists(&crate::model::file_name(path)).await
-                } else {
-                    match Self::cloud_split(c, path).await {
-                        Ok((op, inner)) => op.exists(&dal(&inner, false)).await.unwrap_or(false),
-                        Err(_) => false,
-                    }
-                }
-            }
-        }
-    }
 }
 
-/// Copy an object and confirm the copy is complete (same size) before the caller deletes
-/// the original. Some services (Azure) may finish copies in the background.
-async fn copy_verified(op: &Operator, src: &str, dst: &str) -> Result<()> {
-    let want = op.stat(src).await?.content_length();
-    op.copy(src, dst).await?;
-    for _ in 0..30 {
-        if let Ok(m) = op.stat(dst).await {
-            if m.content_length() == want {
-                return Ok(());
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-    let _ = op.delete(dst).await;
-    bail!("the copy of {src} didn't complete; the original was kept")
-}
-
-/// Copy a local file into an open remote SFTP file.
-async fn sftp_stream(f: &mut russh_sftp::client::fs::File, local: &Path, prog: &Progress) -> Result<()> {
-    let mut file = tokio::fs::File::open(local).await.with_context(|| format!("Cannot read {}", local.display()))?;
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        if prog.cancelled() {
-            bail!("Cancelled");
-        }
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        f.write_all(&buf[..n]).await?;
-        prog.add(n as u64);
-    }
-    f.flush().await?;
-    Ok(())
-}
-
-/// Upload over SFTP without ever losing data:
-/// - new file: written directly (a stopped upload removes only its own partial file);
-/// - existing file: written to `<name>.cybertux-part` and swapped in, so a stopped or
-///   failed upload leaves the original untouched. If the swap can't be done atomically,
-///   the original is moved aside and put back on failure; it is deleted only once the
-///   new file is in place.
-/// - Falls back to overwriting in place (like other clients) when a temp file can't be
-///   created here or would end up with a different owner/group. A symlinked target is
-///   resolved first, so the link stays a link.
-async fn sftp_upload(r: &SftpRemote, local: &Path, target: &str, prog: &Progress) -> Result<()> {
-    let s = &r.sftp;
-    let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
-    let mut target = target.to_string();
-    if s.symlink_metadata(target.clone()).await.map(|m| m.is_symlink()).unwrap_or(false) {
-        if let Ok(real) = s.canonicalize(target.clone()).await {
-            target = real;
-        }
-    }
-    let Some(old) = s.metadata(target.clone()).await.ok().filter(|m| !m.is_dir()) else {
-        let mut f = s.open_with_flags(target.clone(), flags).await?;
-        let res = sftp_stream(&mut f, local, prog).await;
-        let _ = f.shutdown().await;
-        if res.is_err() {
-            let _ = s.remove_file(target.clone()).await;
-        }
-        return res;
-    };
-    let tmp = format!("{target}.cybertux-part");
-    let mut tmp_file = None;
-    if let Ok(f) = s.open_with_flags(tmp.clone(), flags).await {
-        let same_owner = match f.metadata().await {
-            Ok(m) => old.uid.is_none() || (m.uid == old.uid && m.gid == old.gid),
-            Err(_) => false,
-        };
-        if same_owner {
-            tmp_file = Some(f);
-        } else {
-            drop(f);
-            let _ = s.remove_file(tmp.clone()).await;
-        }
-    }
-    let Some(mut f) = tmp_file else {
-        // In-place overwrite: no temp file possible here.
-        let mut f = s.open_with_flags(target.clone(), flags).await?;
-        let res = sftp_stream(&mut f, local, prog).await;
-        let _ = f.shutdown().await;
-        return res;
-    };
-    let res = sftp_stream(&mut f, local, prog).await;
-    let _ = f.shutdown().await;
-    if let Err(e) = res {
-        let _ = s.remove_file(tmp.clone()).await;
-        return Err(e);
-    }
-    if let Some(p) = old.permissions {
-        let attrs = FileAttributes { permissions: Some(p & 0o7777), ..FileAttributes::empty() };
-        let _ = s.set_metadata(tmp.clone(), attrs).await;
-    }
-    if matches!(s.posix_rename(tmp.clone(), target.clone()).await, Ok(true)) || s.rename(tmp.clone(), target.clone()).await.is_ok() {
-        return Ok(());
-    }
-    let backup = format!("{target}.cybertux-old-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-    s.rename(target.clone(), backup.clone())
-        .await
-        .map_err(|e| anyhow!("Could not replace {target}: {}. The original is unchanged; your upload was kept as {tmp}", e.to_string().trim_end_matches('.')))?;
-    if let Err(e) = s.rename(tmp.clone(), target.clone()).await {
-        let _ = s.rename(backup.clone(), target.clone()).await;
-        bail!("Could not replace {target}: {}. The original is unchanged; your upload was kept as {tmp}", e.to_string().trim_end_matches('.'));
-    }
-    let _ = s.remove_file(backup).await;
-    Ok(())
-}
-
-/// Names CyberTux uses for its own temporary files; hidden from listings and folder transfers.
-pub fn is_temp_name(name: &str) -> bool {
-    name.ends_with(".cybertux-part") || name.contains(".cybertux-old-")
-}
-
-async fn read_full(f: &mut tokio::fs::File, buf: &mut [u8]) -> Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        let n = f.read(&mut buf[filled..]).await?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    Ok(filled)
-}
-
-fn part_path(local: &Path) -> PathBuf {
-    let mut s = local.as_os_str().to_owned();
-    s.push(".cybertux-part");
-    PathBuf::from(s)
-}
-
-/// Pick a non-clashing local name: "file (1).txt".
-pub fn unique_local(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
-    }
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    for i in 1.. {
-        let cand = path.with_file_name(format!("{stem} ({i}){ext}"));
-        if !cand.exists() {
-            return cand;
-        }
-    }
-    unreachable!()
-}
-
-/// Pick a non-clashing remote name.
-pub async fn unique_remote(remote: &Remote, path: &str) -> String {
-    if !remote.exists(path).await {
-        return path.to_string();
-    }
-    let name = file_name(path);
-    let parent = crate::model::parent_path(path);
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
-        _ => (name.clone(), String::new()),
-    };
-    for i in 1..1000 {
-        let cand = join_path(&parent, &format!("{stem} ({i}){ext}"));
-        if !remote.exists(&cand).await {
-            return cand;
-        }
-    }
-    path.to_string()
-}
-
-/// Local files under a folder: (absolute path, relative path). Empty folders included with is_dir=true.
-pub fn walk_local(root: &Path) -> Vec<(PathBuf, String, bool)> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut any = false;
-        for e in rd.flatten() {
-            if is_temp_name(&e.file_name().to_string_lossy()) {
-                continue; // a CyberTux download still in progress
-            }
-            any = true;
-            let p = e.path();
-            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-            match e.file_type() {
-                Ok(t) if t.is_dir() => stack.push(p),
-                Ok(_) => out.push((p, rel, false)),
-                Err(_) => {}
-            }
-        }
-        if !any {
-            let rel = dir.strip_prefix(root).unwrap_or(&dir).to_string_lossy().replace('\\', "/");
-            out.push((dir.clone(), rel, true));
-        }
-    }
-    out
+/// Subfolders to visit next: linked folders are skipped, since following them can loop
+/// forever or lead outside the folder.
+pub fn subfolders(list: &[RemoteEntry]) -> Vec<String> {
+    list.iter().filter(|e| e.is_dir && !e.is_link).map(|e| e.path.clone()).collect()
 }
 
 #[allow(dead_code)]
 async fn _assert_send(r: SharedRemote) {
     let _ = r.list("/").await;
-    let _ = futures::stream::empty::<Result<()>>().try_collect::<Vec<_>>().await;
 }
 
 /// Turn verbose cloud API errors into short messages for the UI.
@@ -720,21 +866,17 @@ fn friendly_cloud_error(bm: &Bookmark, e: anyhow::Error) -> anyhow::Error {
             return anyhow!("The {what} “{b}” was not found.");
         }
         return match oe.kind() {
-            opendal::ErrorKind::PermissionDenied => anyhow!(
+            opendal::ErrorKind::PermissionDenied => crate::net::LoginRefused(format!(
                 "Authentication failed: the server rejected your {} / {} (permission denied).",
                 bm.protocol.user_label(),
                 bm.protocol.secret_label()
-            ),
+            ))
+            .into(),
             opendal::ErrorKind::NotFound => anyhow!("The {what} in Path was not found."),
-            opendal::ErrorKind::ConfigInvalid => anyhow!("Invalid settings: {}", first_msg(oe)),
-            _ => anyhow!("Could not connect: {}", first_msg(oe)),
+            opendal::ErrorKind::ConfigInvalid => anyhow!("Invalid settings: {}", plain(&e)),
+            _ => e.context("Could not connect"),
         };
     }
     // Our own bucket-level errors are already readable.
     e
-}
-
-fn first_msg(e: &opendal::Error) -> String {
-    let m = e.message().to_string();
-    if m.is_empty() { format!("{:?}", e.kind()) } else { m }
 }

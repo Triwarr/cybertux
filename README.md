@@ -19,6 +19,7 @@
 CyberTux is a **clean-room implementation of [Cyberduck](https://cyberduck.io)**, written from
 scratch in Rust. It has the same familiar layout as Cyberduck on Windows (bookmarks, Quick
 Connect, a file browser and a Transfers window), starts in a blink and uses little memory.
+It can also keep folders in sync, and show your own files next to the server's in two panes.
 
 <table>
   <tr>
@@ -28,6 +29,10 @@ Connect, a file browser and a Transfers window), starts in a blink and uses litt
   <tr>
     <td><img src="docs/screenshots/light-browser.png" alt="File browser, light mode"></td>
     <td><img src="docs/screenshots/dark-browser.png" alt="File browser, dark mode"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/light-two-panes.png" alt="Two panes, light mode"></td>
+    <td><img src="docs/screenshots/dark-two-panes.png" alt="Two panes, dark mode"></td>
   </tr>
   <tr>
     <td><img src="docs/screenshots/light-bookmarks.png" alt="Bookmarks, light mode"></td>
@@ -55,26 +60,70 @@ release is built automatically by GitHub from the source code in this repository
 
 1. Click **Open Connection**, choose the protocol and fill in the server, username and password.
    Or paste a link into the **URL** field: `sftp://me@myserver.com`, `https://s3.amazonaws.com/my-bucket`, …
-2. Click **Connect**. To keep the connection for next time, right-click it under **History**
-   (the clock button) and choose **Add to Bookmarks**, or make one with **Bookmark → New Bookmark**.
+   (From a terminal: `cybertux sftp://me@myserver.com`.)
+2. Click **Connect**. To keep the connection for next time, choose **Bookmark → New Bookmark**
+   while you're connected.
 3. Browse your files. **Drag files or folders in** from your file manager to upload them,
    **double-click** to open folders, and **right-click** for everything else.
+4. Want to see your own files too? Turn on **View → Show Local Files (Two Panes)** and drag
+   between the two sides.
 
 <p align="center"><img src="docs/screenshots/light-menu.png" width="700" alt="Right-click menu"></p>
 
 ## What it can do
 
-- **Upload & download** files and whole folders, with a Transfers window showing progress,
-  speed, stop, resume and retry. Several transfers run side by side.
-- **Drag & drop**: drag files from Explorer, Nemo, Dolphin or Nautilus onto a folder to upload
-  them into it. Drag items onto another folder inside CyberTux to move them.
-- **Cut & paste** to move files on the server (Ctrl+X / Ctrl+V). Moves never overwrite anything.
+**Transfers**
+- Upload and download files and whole folders, several at a time, with progress, speed and time left.
+- **Continue where it stopped**: after pressing Stop, a lost connection or restarting your
+  computer, transfer the same file again and it picks up from there. (Uploads over WebDAV and to
+  cloud storage start that file over.) Lost connections are retried by themselves.
+- **Speed limit** for uploads and downloads, and how many transfers run at once.
+- Files keep their modification date wherever the server allows it.
+- If a file already exists: overwrite it, skip it or keep both.
+- **Never half a file**: uploads get a temporary name until they're complete, so the old version
+  stays in place until the new one is there (unless the server doesn't allow renaming).
+
+**Synchronize folders**
+- **Upload**, **Download** or **Mirror** (both ways). You first get a list of what will change,
+  and can untick anything or turn its direction around. Nothing is deleted unless you ask for it.
+- **Keep the server up to date**: every file you save is uploaded by itself while CyberTux is open.
+
+<p align="center"><img src="docs/screenshots/light-synchronize.png" width="800" alt="Synchronize: the list of changes, before anything is changed"></p>
+
+**Working with files**
+- **Two panes** if you like: your computer on the left, the server on the right. Off by default.
+- **Drag & drop** from Explorer, Nemo, Dolphin or Nautilus, between the two panes, and between
+  folders on the server (hold Ctrl to copy instead of move).
+- **Cut, Copy and Paste**, also to and from your file manager, and **Duplicate**. Moving and
+  copying never overwrite anything.
 - **Edit in place**: open a remote file in your own editor and it's uploaded every time you save.
-- **Bookmarks and history**, with passwords kept safe in the system keyring
-  (KWallet / GNOME Keyring on Linux, Credential Manager on Windows), never in plain text.
-- **Light and dark mode**, following your system or set by hand (View → Appearance).
-- **Safe overwrites**: a stopped or failed upload never damages the file already on the server.
-- Rename, delete, new folder, copy URL, file permissions (SFTP/FTP), search and hidden files.
+- **Search** in all subfolders (`*` and `?` work too), and calculate the size of a folder.
+- **Share a file from cloud storage** with a link that works for an hour, a day or a week.
+- Rename, delete, new folder, new file, file permissions (SFTP/FTP), hidden files.
+
+**And also**
+- Several windows, for several servers at once.
+- Bookmarks and history, with passwords kept safe in the system keyring (KWallet / GNOME
+  Keyring on Linux, Credential Manager on Windows), never in plain text.
+- Light and dark mode, following your system or set by hand (View → Appearance).
+
+## Coming from Cyberduck?
+
+You'll find everything in the same menus, with the same names:
+
+| You're looking for | It's here |
+|---|---|
+| Open Connection, Quick Connect, bookmarks, history | in the same places |
+| Synchronize (Upload / Download / Mirror) | **File → Synchronize…** |
+| Duplicate, New Folder, New File, Info | **File** menu, same shortcuts |
+| Pre-signed links | **Edit → Copy URL** |
+| Stop, Resume, Reload, Clean Up, connections, bandwidth | the **Transfers** window (Ctrl+T) |
+| Folder size | **File → Info** (Alt+Enter), then **Calculate** |
+| Filter and search in subfolders | the search field (Ctrl+F); press Enter to include subfolders |
+| Retry failed connections | **Edit → Preferences… → Connection** |
+
+New here: **View → Show Local Files (Two Panes)**, and **Then keep the server up to date** in
+Synchronize. Not here yet: see [Known limitations](#known-limitations).
 
 ### Protocols
 
@@ -96,17 +145,27 @@ New Folder at the top level creates a bucket.
 
 | Key | Action |
 |---|---|
+| Ctrl+N / Ctrl+O | New window / open connection |
+| Ctrl+B / Ctrl+T | Bookmarks / transfers |
+| Ctrl+Shift+B / Ctrl+E | New bookmark / edit bookmark |
 | Enter | Open folder / file |
-| Backspace | Up one folder |
+| ↑ ↓ Home End PgUp PgDn | Move through the list (with Shift: select) |
+| Type a name | Jump to it |
+| Backspace or Ctrl+↑ | Up one folder |
 | Alt+← / Alt+→ | Back / forward |
-| F5 | Refresh |
-| F2 | Rename |
-| Del | Delete |
-| Ctrl+X / Ctrl+V | Cut / paste (move) |
-| Esc | Cancel a cut or drag |
+| Ctrl+G | Go to folder |
+| F5 or Ctrl+R | Refresh |
+| Ctrl+F, then Enter | Filter this folder, then search its subfolders too |
+| Alt+↓ / Alt+↑ | Download / upload |
+| Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste |
+| Ctrl+D / F2 / Del | Duplicate / rename / delete |
+| Ctrl+Shift+N / Ctrl+Shift+F | New folder / new file |
+| Alt+Enter | Info / permissions |
 | Ctrl+A | Select all |
-| Ctrl+I | Info / permissions |
-| Ctrl+Shift+N | New folder |
+| Ctrl+H | Show hidden files |
+| Ctrl+, | Preferences |
+| Ctrl+Y | Disconnect |
+| Esc | Cancel a cut or drag, leave the search results |
 
 </details>
 
@@ -185,8 +244,13 @@ cybertux --edgetest "sftp://user@host" 'password' /path/on/server/edge
 
 ## Known limitations
 
-- Dragging files *out of* CyberTux onto the desktop isn't supported yet (use Download).
+- Dragging files *out of* CyberTux onto the desktop isn't supported yet. Use Download, or the
+  two-pane view.
 - Not yet supported: Cryptomator vaults, and Dropbox / Google Drive / OneDrive.
+- A few FTP servers list times in their own time zone without saying which. CyberTux finds out by
+  itself after the first upload or comparison; if it can't, set **Timezone** in the bookmark.
+- Cloud storage can't store modification dates, so files there get the time of the upload.
+  Synchronize takes that into account.
 - Google Cloud Storage and Backblaze B2 haven't been tested against a live account yet.
 
 ## License

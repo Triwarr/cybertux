@@ -24,6 +24,7 @@ pub async fn run(url: &str, secret: Option<String>, dir: &str) -> Result<()> {
         },
         Ok(v) => v,
     };
+    let remote = Arc::new(remote);
     let keep = join_path(dir, "real/keep.txt");
     let _ = &bm;
     let names = |l: Vec<crate::model::RemoteEntry>| l.into_iter().map(|e| e.name).collect::<Vec<_>>();

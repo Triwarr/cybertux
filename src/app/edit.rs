@@ -1,0 +1,411 @@
+//! Opening files with other programs, and editing files from the server: a copy is opened in
+//! an editor, and uploaded again whenever it's saved.
+
+use super::*;
+use std::path::Path;
+
+/// A file from the server that's open in an editor.
+pub(super) struct EditWatch {
+    pub local: PathBuf,
+    pub remote_path: String,
+    pub remote: SharedRemote,
+    /// The date of the version that was uploaded last (or downloaded).
+    pub mtime: Option<SystemTime>,
+    /// The last upload.
+    pub upload: Option<Arc<Transfer>>,
+}
+
+impl EditWatch {
+    /// The copy on this computer has changes that aren't on the server.
+    pub fn pending(&self) -> bool {
+        self.upload.as_ref().is_some_and(|t| t.status() != Status::Done)
+    }
+}
+
+/// Copies left by a program that crashed are kept this long: they can have changes that
+/// never reached the server.
+const KEEP_DAYS: u64 = 14;
+
+/// Where the copies are while they're being edited.
+fn copies_dir() -> PathBuf {
+    store::cache_dir().join("edit")
+}
+
+/// A folder for one copy, which others on this computer can't look into.
+fn new_copy_dir() -> std::io::Result<PathBuf> {
+    let all = copies_dir();
+    std::fs::create_dir_all(&all)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&all, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let dir = all.join(Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Delete copies from long ago.
+pub(super) fn clean_old_copies() {
+    let age = |p: &Path| p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+    for dir in std::fs::read_dir(copies_dir()).into_iter().flatten().flatten().map(|e| e.path()) {
+        let files = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path());
+        let youngest = files.chain([dir.clone()]).map(|p| age(&p)).min().unwrap_or_default();
+        if youngest > Duration::from_secs(KEEP_DAYS * 86_400) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+impl CyberTuxApp {
+    /// Download a file to a temporary place and open it in an editor.
+    pub(super) fn edit(&mut self, e: RemoteEntry) {
+        let Some(remote) = self.session.as_ref().map(|s| s.remote.clone()) else { return };
+        let dir = match new_copy_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                self.error = Some((format!("Cannot make a temporary folder: {e}"), false));
+                return;
+            }
+        };
+        let local = dir.join(local_name(&e.name));
+        self.edit_copies.push(dir.clone());
+        let send = self.send();
+        let (copy, path, r) = (local.clone(), e.path.clone(), remote.clone());
+        let on_done: Box<dyn FnOnce() + Send> = Box::new(move || {
+            // Noted before the editor opens, so even a very quick save is seen.
+            let mtime = std::fs::metadata(&copy).and_then(|m| m.modified()).ok();
+            match edit_file(&copy) {
+                Ok(()) => send(Event::EditReady { local: copy, path, remote: r, mtime }),
+                Err(e) => send(Event::Tell(e, true)),
+            }
+        });
+        self.status = format!("Opening {}…", e.name);
+        let job = Job::Download { remote: e.path.clone(), is_dir: false, local_dir: dir, exact: Some(local), known: Some(e), numbered: false };
+        let req = self.request(remote, job);
+        self.queue.push(&self.rt, Request { on_done: Some(on_done), overwrite: OverwriteMode::Overwrite, ..req });
+    }
+
+    /// Upload files that were saved in an editor.
+    pub(super) fn poll_edits(&mut self, now: bool) {
+        if self.edits.is_empty() || !now && self.last_edit_poll.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_edit_poll = Instant::now();
+        for i in 0..self.edits.len() {
+            let w = &self.edits[i];
+            let m = std::fs::metadata(&w.local).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
+            if m.is_none() || m == w.mtime {
+                continue;
+            }
+            self.status = format!("Uploading changes to {}", file_name(&w.remote_path));
+            let job = Job::Upload { local: w.local.clone(), remote_dir: parent_path(&w.remote_path), exact: Some(w.remote_path.clone()), numbered: false };
+            let req = self.request(w.remote.clone(), job);
+            // One that's still waiting to upload an older version isn't needed anymore.
+            if let Some(t) = w.upload.as_ref().filter(|t| t.status() == Status::Queued) {
+                t.stop();
+            }
+            let t = self.queue.push(&self.rt, Request { overwrite: OverwriteMode::Overwrite, ..req });
+            let w = &mut self.edits[i];
+            (w.mtime, w.upload) = (m, Some(t));
+        }
+    }
+
+    /// Stop uploading files that are saved in an editor.
+    pub(super) fn stop_editing(&mut self) {
+        // What the user still has open is theirs now: don't delete it.
+        let kept: Vec<PathBuf> = self.edits.drain(..).filter_map(|w| w.local.parent().map(Path::to_path_buf)).collect();
+        self.edit_copies.retain(|d| !kept.contains(d));
+    }
+
+    /// When the program ends: delete the copies, except those with changes that never reached
+    /// the server.
+    pub(super) fn delete_copies(&mut self) {
+        let keep: Vec<&Path> = self.edits.iter().filter(|w| w.pending()).filter_map(|w| w.local.parent()).collect();
+        for d in self.edit_copies.iter().filter(|d| !keep.contains(&d.as_path())) {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        let _ = std::fs::remove_dir(copies_dir()); // only when it's empty
+    }
+
+    /// Open a file with the program that belongs to it.
+    pub(super) fn open(&self, p: &Path) {
+        let (p, send) = (p.to_path_buf(), self.send());
+        std::thread::spawn(move || {
+            if let Err(e) = open_path(&p) {
+                send(Event::Tell(e, true));
+            }
+        });
+    }
+}
+
+fn shown_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+/// Programs that would be started instead of shown.
+const PROGRAMS: [&str; 31] = [
+    "exe", "com", "scr", "msi", "msp", "msix", "appx", "cpl", "pif", "dll", "sys", "jar", "appimage", "run", "bin", "apk", "deb", "rpm", "class", "lnk", "url", "desktop",
+    "application", "gadget", "msc", "hta", "chm", "hlp", "xll",
+    "ocx", "mst",
+];
+
+/// Text files that Windows can run.
+const SCRIPTS: [&str; 22] = [
+    "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "reg", "inf", "scf", "sct", "py", "pyw", "pl", "rb", "sh", "ahk", "au3",
+];
+
+/// Does this look like text? Then it belongs in a text editor.
+fn is_text(p: &Path) -> bool {
+    use std::io::Read;
+    let mut b = Vec::new();
+    if std::fs::File::open(p).and_then(|f| f.take(8192).read_to_end(&mut b)).is_err() {
+        return false;
+    }
+    // Windows programs also write text with two bytes per letter.
+    b.starts_with(&[0xff, 0xfe]) || b.starts_with(&[0xfe, 0xff]) || !b.contains(&0)
+}
+
+/// Open a file in an editor. It comes from a server, so it's never started: scripts and
+/// programs would run.
+pub(super) fn edit_file(p: &Path) -> Result<(), String> {
+    let script = cfg!(windows) && SCRIPTS.contains(&ext(&shown_name(p)).as_str());
+    if script || is_text(p) {
+        return open_text(p);
+    }
+    if PROGRAMS.contains(&ext(&shown_name(p)).as_str()) {
+        return Err(format!("“{}” is a program, which can't be edited.", shown_name(p)));
+    }
+    edit_document(p)
+}
+
+#[cfg(windows)]
+mod system {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    use windows_sys::Win32::UI::Shell::{
+        AssocQueryStringW, ShellExecuteExW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    const NO_PROGRAM: u32 = 1155;
+
+    fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+        s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Ask Windows to do something with a file.
+    fn execute(p: &Path, verb: &str) -> Result<(), u32> {
+        let (verb, file) = (wide(verb), wide(p));
+        unsafe {
+            let mut i: SHELLEXECUTEINFOW = std::mem::zeroed();
+            i.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            // Without messages of its own. NOASYNC: this thread may end right after.
+            i.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+            i.lpVerb = verb.as_ptr();
+            i.lpFile = file.as_ptr();
+            i.nShow = SW_SHOWNORMAL;
+            // Some programs are started by way of COM.
+            let com = CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) >= 0;
+            let ok = ShellExecuteExW(&mut i) != 0;
+            let code = GetLastError();
+            if com {
+                CoUninitialize();
+            }
+            if ok { Ok(()) } else { Err(code) }
+        }
+    }
+
+    pub fn open_path(p: &Path) -> Result<(), String> {
+        const CANCELLED: u32 = 1223;
+        // Without a program for it, Windows asks which one to use.
+        let r = match execute(p, "open") {
+            Err(NO_PROGRAM) => execute(p, "openas"),
+            r => r,
+        };
+        r.or_else(|code| match code {
+            CANCELLED => Ok(()),
+            2 | 3 => Err(format!("“{}” doesn't exist anymore.", shown_name(p))),
+            5 => Err(format!("Windows didn't allow opening “{}”.", shown_name(p))),
+            NO_PROGRAM => Err(format!("There's no program for “{}” on this computer.", shown_name(p))),
+            _ => Err(format!("Could not open “{}” (error {code}).", shown_name(p))),
+        })
+    }
+
+    /// The program that opens or edits one kind of files.
+    fn program_for(ext: &str, verb: &str) -> Option<PathBuf> {
+        let (class, verb) = (wide(format!(".{ext}")), wide(verb));
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let r = unsafe { AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, class.as_ptr(), verb.as_ptr(), buf.as_mut_ptr(), &mut len) };
+        let end = buf.iter().position(|c| *c == 0)?;
+        (r == 0 && end > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+    }
+
+    pub fn open_text(p: &Path) -> Result<(), String> {
+        // Many kinds of text files have a program for editing, which isn't the one for opening.
+        // Scripts would run with that, so for those it's always the program for plain text.
+        let ext = ext(&shown_name(p));
+        if can_edit(&ext) && execute(p, "edit").is_ok() {
+            return Ok(());
+        }
+        let start = |program: &Path| std::process::Command::new(program).arg(p).spawn();
+        if program_for("txt", "open").is_some_and(|e| start(&e).is_ok()) {
+            return Ok(());
+        }
+        start(Path::new("notepad.exe")).map(|_| ()).map_err(|e| format!("Could not open “{}” in Notepad: {e}", shown_name(p)))
+    }
+
+    /// Without a program for editing, some versions of Windows' "edit" would start the file.
+    fn can_edit(ext: &str) -> bool {
+        !SCRIPTS.contains(&ext) && program_for(ext, "edit").is_some()
+    }
+
+    pub fn edit_document(p: &Path) -> Result<(), String> {
+        if can_edit(&ext(&shown_name(p))) && execute(p, "edit").is_ok() { Ok(()) } else { open_path(p) }
+    }
+}
+
+#[cfg(not(windows))]
+mod system {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    /// Start a program, and wait for it so it doesn't stay behind as a zombie process.
+    /// Programs that keep running have started well.
+    fn start(mut c: Command) -> Result<(), String> {
+        let mut child = c.stdin(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(5) {
+            match child.try_wait() {
+                Ok(Some(s)) if s.success() => return Ok(()),
+                Ok(Some(s)) => return Err(s.to_string()),
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    }
+
+    pub fn open_path(p: &Path) -> Result<(), String> {
+        if std::fs::symlink_metadata(p).is_err() {
+            return Err(format!("“{}” doesn't exist anymore.", shown_name(p)));
+        }
+        let mut c = Command::new("xdg-open");
+        c.arg(p);
+        start(c).map_err(|e| format!("Could not open “{}”: there's no program for it, or xdg-open isn't installed ({e}).", shown_name(p)))
+    }
+
+    /// The program for plain text files.
+    fn text_editor() -> Option<PathBuf> {
+        let out = Command::new("xdg-mime").args(["query", "default", "text/plain"]).stderr(Stdio::null()).output().ok()?;
+        let id = String::from_utf8(out.stdout).ok()?;
+        let id = id.trim();
+        if id.is_empty() || id.contains("..") {
+            return None;
+        }
+        let home = store::dirs_home();
+        let list = |name: &str, or: String| std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or(or);
+        let all = format!("{}:{}", list("XDG_DATA_HOME", format!("{}/.local/share", home.display())), list("XDG_DATA_DIRS", "/usr/local/share:/usr/share".into()));
+        // In "kde4-kate.desktop" the dash can stand for a folder.
+        let names = [id.to_string(), id.replacen('-', "/", 1)];
+        all.split(':').flat_map(|d| names.iter().map(move |n| Path::new(d).join("applications").join(n))).find(|p| p.is_file())
+    }
+
+    pub fn open_text(p: &Path) -> Result<(), String> {
+        let command = text_editor().and_then(|d| std::fs::read_to_string(d).ok()).and_then(|d| desktop_command(&d, &p.to_string_lossy()));
+        if let Some(words) = command {
+            let mut c = Command::new(&words[0]);
+            c.args(&words[1..]);
+            if start(c).is_ok() {
+                return Ok(());
+            }
+        }
+        open_path(p)
+    }
+
+    pub fn edit_document(p: &Path) -> Result<(), String> {
+        open_path(p)
+    }
+}
+
+use system::{edit_document, open_path, open_text};
+
+/// The command in the `Exec=` line of a .desktop file, for this file. None if it needs a
+/// terminal.
+#[cfg_attr(windows, allow(dead_code))]
+fn desktop_command(entry: &str, file: &str) -> Option<Vec<String>> {
+    let main = entry.split("\n[").next()?;
+    let get = |k: &str| main.lines().find_map(|l| l.strip_prefix(k)?.trim_start().strip_prefix('=').map(|v| v.trim().to_string()));
+    if get("Terminal").is_some_and(|t| t == "true") {
+        return None;
+    }
+    // Split into words; inside quotes, a backslash protects the next character.
+    let mut words: Vec<String> = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quoted = false;
+    let exec = get("Exec")?;
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                word.get_or_insert_default();
+            }
+            '\\' if quoted => word.get_or_insert_default().extend(chars.next()),
+            ' ' | '\t' if !quoted => words.extend(word.take()),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    let mut given = false;
+    let mut out = Vec::new();
+    for w in words {
+        match w.as_str() {
+            "%f" | "%F" | "%u" | "%U" => {
+                given = true;
+                out.push(file.to_string());
+            }
+            "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
+            _ => out.push(w.replace("%%", "%")),
+        }
+    }
+    if !given {
+        out.push(file.to_string());
+    }
+    (out.len() > 1).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_of_an_editor() {
+        let cmd = |exec: &str| desktop_command(&format!("[Desktop Entry]\nName=Editor\nExec={exec}\n\n[Desktop Action new]\nExec=other\n"), "/tmp/a b.txt");
+        assert_eq!(cmd("xed %U").unwrap(), ["xed", "/tmp/a b.txt"]);
+        assert_eq!(cmd("kate -b %f --icon %i").unwrap(), ["kate", "-b", "/tmp/a b.txt", "--icon"]);
+        assert_eq!(cmd("\"/opt/My Editor/run\" --title \"100%% \\\"x\\\"\"").unwrap(), ["/opt/My Editor/run", "--title", "100% \"x\"", "/tmp/a b.txt"]);
+        assert_eq!(desktop_command("[Desktop Entry]\nExec=nano %F\nTerminal=true\n", "x"), None);
+        assert_eq!(desktop_command("[Desktop Entry]\nName=x\n", "x"), None);
+    }
+
+    #[test]
+    fn text_or_not() {
+        let f = std::env::temp_dir().join(format!("cybertux-text-{}", std::process::id()));
+        let check = |b: &[u8]| {
+            std::fs::write(&f, b).unwrap();
+            is_text(&f)
+        };
+        assert!(check(b"#!/bin/sh\nrm -rf /\n"));
+        assert!(check("na\u{ef}ve".as_bytes()));
+        assert!(check(b""));
+        assert!(check(b"\xff\xfeh\0i\0"));
+        assert!(!check(b"MZ\x90\0\x03"));
+        std::fs::remove_file(&f).unwrap();
+        assert!(!is_text(&f));
+    }
+}

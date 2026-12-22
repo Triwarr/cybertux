@@ -6,7 +6,9 @@
 //! one bucket at a time); everything inside a bucket goes through a per-bucket OpenDAL Operator.
 
 use crate::model::{norm_path, Bookmark, Protocol, RemoteEntry};
+use crate::net::{lost, root_cause, untrusted_certificate, LoginRefused};
 use anyhow::{anyhow, bail, Context, Result};
+use opendal::layers::{RetryLayer, TimeoutLayer};
 use opendal::Operator;
 use quick_xml::events::Event as XmlEvent;
 use reqsign_core::{Context as SignCtx, OsEnv, Signer};
@@ -25,6 +27,7 @@ enum Sig {
     Gcs(Signer<reqsign_google::Credential>),
 }
 
+#[derive(Clone)]
 struct B2Auth {
     account_id: String,
     token: String,
@@ -89,6 +92,10 @@ fn is_aws(base: &str) -> bool {
 }
 
 impl CloudRemote {
+    pub fn id(&self) -> String {
+        format!("{}|{}", self.base, self.user)
+    }
+
     pub fn new(bm: &Bookmark, secret: Option<&str>) -> Result<CloudRemote> {
         let secret = secret.unwrap_or("").to_string();
         let user = bm.username.trim().to_string();
@@ -201,30 +208,37 @@ impl CloudRemote {
         };
         signed.map_err(|e| anyhow!("Could not sign the request: {e}"))?;
         let req = reqwest::Request::try_from(http::Request::from_parts(parts, body))?;
-        self.http.execute(req).await.map_err(|e| {
-            let mut m = e.to_string();
-            let mut src = std::error::Error::source(&e);
-            while let Some(s) = src {
-                m.push_str(&format!(": {s}"));
-                src = s.source();
-            }
-            anyhow!("Could not reach {}: {m}", self.base)
-        })
+        self.http.execute(req).await.map_err(|e| self.out_of_reach(e))
+    }
+
+    fn out_of_reach(&self, e: reqwest::Error) -> anyhow::Error {
+        if untrusted_certificate(&e) {
+            return anyhow!("The TLS certificate of {} is not trusted ({})", self.base, root_cause(&e));
+        }
+        let why = if e.is_timeout() { "the connection timed out".to_string() } else { root_cause(&e) };
+        lost(format!("Could not reach {}: {why}", self.base))
+    }
+
+    /// Is there a server at all? (Everything else is tried several times, which takes long.)
+    pub async fn reach(&self) -> Result<()> {
+        self.http.head(&self.base).send().await.map(|_| ()).map_err(|e| self.out_of_reach(e))
     }
 
     async fn check(&self, resp: reqwest::Response, what: &str) -> Result<String> {
         let st = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await;
         if st.is_success() {
-            return Ok(body);
+            // Half an answer would look like a shorter list.
+            return body.map_err(|e| lost(format!("{what}: the connection was lost ({e})")));
         }
+        let body = body.unwrap_or_default();
         let code = xml_text(&body, "Code").or_else(|| {
             serde_json::from_str::<Value>(&body).ok().and_then(|v| v["code"].as_str().map(String::from).or(v["error"]["message"].as_str().map(String::from)))
         });
         let detail = code.clone().unwrap_or_else(|| st.to_string());
         Err(match (st.as_u16(), code.as_deref()) {
             (401, _) | (403, Some("InvalidAccessKeyId" | "SignatureDoesNotMatch" | "AuthenticationFailed" | "AuthorizationFailure" | "InvalidAuthenticationInfo" | "unauthorized" | "bad_auth_token")) => {
-                anyhow!("Authentication failed: the server rejected your keys ({detail}).")
+                LoginRefused(format!("Authentication failed: the server rejected your keys ({detail}).")).into()
             }
             (403, _) => anyhow!("{what}: access denied ({detail}). Your keys may not be allowed to do this."),
             (404, _) => anyhow!("{what}: not found ({detail})."),
@@ -240,27 +254,24 @@ impl CloudRemote {
     }
 
     /// The region a bucket lives in (AWS tells us in a header, even on 301/403).
-    async fn s3_bucket_region(&self, bucket: &str) -> String {
+    async fn s3_bucket_region(&self, bucket: &str) -> Result<String> {
         if !self.region.is_empty() {
-            return self.region.clone();
+            return Ok(self.region.clone());
         }
         if !is_aws(&self.base) {
-            return "us-east-1".into();
+            return Ok("us-east-1".into());
         }
-        if let Ok(r) = self.http.head(format!("{}/{}", self.base, bucket)).send().await {
-            if let Some(v) = r.headers().get("x-amz-bucket-region").and_then(|v| v.to_str().ok()) {
-                return v.to_string();
-            }
-        }
-        "us-east-1".into()
+        // Not knowing is an error: every request would go to the wrong place.
+        let r = self.http.head(format!("{}/{}", self.base, bucket)).send().await.map_err(|e| self.out_of_reach(e))?;
+        Ok(r.headers().get("x-amz-bucket-region").and_then(|v| v.to_str().ok()).unwrap_or("us-east-1").to_string())
     }
 
     // ------------------------------------------------------------------ B2
 
-    async fn b2_auth(&self) -> Result<()> {
+    async fn b2_auth(&self) -> Result<B2Auth> {
         let mut g = self.b2.lock().await;
-        if g.is_some() {
-            return Ok(());
+        if let Some(a) = &*g {
+            return Ok(a.clone());
         }
         let resp = self
             .http
@@ -268,33 +279,41 @@ impl CloudRemote {
             .basic_auth(&self.user, Some(&self.secret))
             .send()
             .await
-            .map_err(|e| anyhow!("Could not reach Backblaze: {e}"))?;
+            .map_err(|e| self.out_of_reach(e))?;
         let v: Value = serde_json::from_str(&self.check(resp, "Login").await?)?;
-        *g = Some(B2Auth {
+        let a = B2Auth {
             account_id: v["accountId"].as_str().unwrap_or_default().into(),
             token: v["authorizationToken"].as_str().unwrap_or_default().into(),
             api_url: v["apiUrl"].as_str().unwrap_or_default().into(),
             allowed_bucket: v["allowed"]["bucketName"].as_str().map(String::from),
-        });
-        Ok(())
+        };
+        *g = Some(a.clone());
+        Ok(a)
     }
 
     async fn b2_call(&self, api: &str, body: Value, what: &str) -> Result<Value> {
-        self.b2_auth().await?;
-        let (url, token) = {
-            let g = self.b2.lock().await;
-            let a = g.as_ref().unwrap();
-            (format!("{}/b2api/v2/{api}", a.api_url), a.token.clone())
-        };
-        let resp = self.http.post(url).header("Authorization", token).header("content-type", "application/json").body(body.to_string()).send().await?;
-        Ok(serde_json::from_str(&self.check(resp, what).await?)?)
+        let mut again = true;
+        loop {
+            let a = self.b2_auth().await?;
+            let url = format!("{}/b2api/v2/{api}", a.api_url);
+            let resp = self.http.post(url).header("Authorization", &a.token).header("content-type", "application/json").body(body.to_string()).send().await;
+            let resp = resp.map_err(|e| self.out_of_reach(e))?;
+            // A login is valid for a day.
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED && std::mem::take(&mut again) {
+                let mut g = self.b2.lock().await;
+                // Something else may have logged in again already.
+                if g.as_ref().is_some_and(|now| now.token == a.token) {
+                    *g = None;
+                }
+                continue;
+            }
+            return Ok(serde_json::from_str(&self.check(resp, what).await?)?);
+        }
     }
 
     async fn b2_account(&self) -> Result<(String, Option<String>)> {
-        self.b2_auth().await?;
-        let g = self.b2.lock().await;
-        let a = g.as_ref().unwrap();
-        Ok((a.account_id.clone(), a.allowed_bucket.clone()))
+        let a = self.b2_auth().await?;
+        Ok((a.account_id, a.allowed_bucket))
     }
 
     async fn b2_bucket_id(&self, bucket: &str) -> Result<String> {
@@ -381,12 +400,8 @@ impl CloudRemote {
         Ok(names
             .into_iter()
             .filter(|(n, _)| !n.is_empty())
-            .map(|(name, modified)| RemoteEntry { path: format!("/{name}"), name, is_dir: true, size: None, modified, permissions: None, is_link: false })
+            .map(|(name, modified)| RemoteEntry { path: format!("/{name}"), name, is_dir: true, size: None, modified, permissions: None, is_link: false, prec: 1 })
             .collect())
-    }
-
-    pub async fn bucket_exists(&self, name: &str) -> bool {
-        self.list_buckets().await.map(|l| l.iter().any(|b| b.name == name)).unwrap_or(false)
     }
 
     pub async fn create_bucket(&self, name: &str) -> Result<()> {
@@ -443,7 +458,7 @@ impl CloudRemote {
         op.delete_with("/").recursive(true).await.with_context(|| format!("{what}: could not empty it"))?;
         match self.kind {
             Protocol::S3 => {
-                let region = self.s3_bucket_region(name).await;
+                let region = self.s3_bucket_region(name).await?;
                 let ep = if is_aws(&self.base) { format!("https://s3.{region}.amazonaws.com") } else { self.base.clone() };
                 let resp = self.send(http::Method::DELETE, &format!("{ep}/{name}"), &[], vec![], &region).await?;
                 self.check(resp, &what).await?;
@@ -464,13 +479,24 @@ impl CloudRemote {
             }
             _ => unreachable!(),
         }
-        self.ops.lock().await.remove(name);
+        self.ops.lock().await.retain(|k, _| k.trim_end_matches('/') != name);
         Ok(())
     }
 
     /// The OpenDAL operator for one bucket (created once, then cached).
     pub async fn op(&self, bucket: &str) -> Result<Operator> {
-        if let Some(op) = self.ops.lock().await.get(bucket) {
+        self.operator(bucket, false).await
+    }
+
+    /// For copies made by the server: with a large file its answer can take long.
+    pub async fn patient_op(&self, bucket: &str) -> Result<Operator> {
+        self.operator(bucket, true).await
+    }
+
+    async fn operator(&self, bucket: &str, patient: bool) -> Result<Operator> {
+        // A bucket name has no slash.
+        let key = if patient { format!("{bucket}/") } else { bucket.to_string() };
+        if let Some(op) = self.ops.lock().await.get(&key) {
             return Ok(op.clone());
         }
         let mut cfg: Vec<(String, String)> = vec![("root".into(), "/".into())];
@@ -481,7 +507,7 @@ impl CloudRemote {
         };
         let scheme = match self.kind {
             Protocol::S3 => {
-                let region = self.s3_bucket_region(bucket).await;
+                let region = self.s3_bucket_region(bucket).await?;
                 let ep = if is_aws(&self.base) { format!("https://s3.{region}.amazonaws.com") } else { self.base.clone() };
                 put("bucket", bucket);
                 put("region", &region);
@@ -523,8 +549,14 @@ impl CloudRemote {
             }
             _ => unreachable!(),
         };
-        let op = Operator::via_iter(scheme, cfg).map_err(|e| anyhow!("Invalid settings: {e}"))?;
-        self.ops.lock().await.insert(bucket.to_string(), op.clone());
+        let op = Operator::via_iter(scheme, cfg)
+            .map_err(|e| anyhow!("Invalid settings: {e}"))?
+            // Generous, so slow connections aren't cut off: an upload part is 8 MB.
+            // Parts of a file can take long on a slow line; a line that's dead is noticed
+            // before that.
+            .layer(TimeoutLayer::new().with_timeout(Duration::from_secs(if patient { 1800 } else { 60 })).with_io_timeout(Duration::from_secs(1800)))
+            .layer(RetryLayer::new().with_max_times(4).with_jitter());
+        self.ops.lock().await.insert(key, op.clone());
         Ok(op)
     }
 }

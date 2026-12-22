@@ -20,6 +20,65 @@ pub struct Settings {
     /// Light / dark theme.
     #[serde(default)]
     pub appearance: Appearance,
+    /// Preserve modification date: copies get the date of the original.
+    #[serde(default = "yes")]
+    pub keep_dates: bool,
+    /// Show the Transfers window when a transfer starts.
+    #[serde(default = "yes")]
+    pub open_transfers: bool,
+    /// Upload with a temporary name, and rename the file when it's complete.
+    #[serde(default = "yes")]
+    pub temp_names: bool,
+    /// Bandwidth limits in bytes per second (0 = unlimited).
+    #[serde(default)]
+    pub limit_up: u64,
+    #[serde(default)]
+    pub limit_down: u64,
+    /// Repeat failed networking tasks: how often.
+    #[serde(default = "five")]
+    pub retries: u32,
+    /// Show local files next to the server's (two panes), and which folder.
+    #[serde(default)]
+    pub local_pane: bool,
+    #[serde(default)]
+    pub local_dir: PathBuf,
+    /// Column widths: size, modified, permissions, folder (search results).
+    #[serde(default = "columns")]
+    pub columns: [f32; 4],
+    #[serde(default = "local_columns")]
+    pub local_columns: [f32; 2],
+    /// Folders synchronized before, most recent first.
+    #[serde(default)]
+    pub sync: Vec<SyncPair>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn columns() -> [f32; 4] {
+    [90.0, 130.0, 95.0, 300.0]
+}
+
+fn local_columns() -> [f32; 2] {
+    [74.0, 124.0]
+}
+
+fn five() -> u32 {
+    5
+}
+
+/// Settings of an earlier Synchronize, offered again for the same folder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncPair {
+    pub server: String,
+    pub remote: String,
+    pub local: PathBuf,
+    pub direction: crate::sync::Direction,
+    #[serde(default)]
+    pub delete: bool,
+    #[serde(default)]
+    pub skip: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -71,11 +130,22 @@ impl Default for Settings {
             confirm_delete: true,
             overwrite: OverwriteMode::Overwrite,
             appearance: Appearance::System,
+            keep_dates: true,
+            open_transfers: true,
+            temp_names: true,
+            limit_up: 0,
+            limit_down: 0,
+            retries: 5,
+            local_pane: false,
+            local_dir: PathBuf::new(),
+            columns: columns(),
+            local_columns: local_columns(),
+            sync: Vec::new(),
         }
     }
 }
 
-fn dirs_home() -> PathBuf {
+pub fn dirs_home() -> PathBuf {
     directories::BaseDirs::new()
         .map(|b| b.home_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
@@ -132,13 +202,40 @@ fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
 }
 
-pub fn load_bookmarks() -> Vec<Bookmark> {
-    let mut v: Vec<Bookmark> = std::fs::read_to_string(bookmarks_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    v.iter_mut().for_each(Bookmark::migrate);
+fn read_json<T: serde::de::DeserializeOwned>(path: PathBuf) -> Option<T> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// Read a file when the program starts. If it can't be understood, a copy is kept, because
+/// the next change would overwrite it.
+fn load_json<T: serde::de::DeserializeOwned>(path: PathBuf) -> Option<T> {
+    let v = read_json(path.clone());
+    if v.is_none() && path.exists() {
+        let _ = std::fs::copy(&path, path.with_extension("json.unreadable"));
+    }
     v
+}
+
+fn read_list(path: PathBuf, first: bool) -> Option<Vec<Bookmark>> {
+    let mut v: Vec<Bookmark> = if first { load_json(path)? } else { read_json(path)? };
+    v.iter_mut().for_each(Bookmark::migrate);
+    Some(v)
+}
+
+/// When the bookmarks, history and settings were last changed.
+pub type Stamps = [Option<std::time::SystemTime>; 3];
+
+pub fn stamps() -> Stamps {
+    [bookmarks_path(), history_path(), settings_path()].map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+pub fn load_bookmarks() -> Vec<Bookmark> {
+    read_list(bookmarks_path(), true).unwrap_or_default()
+}
+
+/// None if they can't be read.
+pub fn read_bookmarks() -> Option<Vec<Bookmark>> {
+    read_list(bookmarks_path(), false)
 }
 
 pub fn save_bookmarks(list: &[Bookmark]) -> Result<()> {
@@ -146,18 +243,34 @@ pub fn save_bookmarks(list: &[Bookmark]) -> Result<()> {
 }
 
 pub fn load_settings() -> Settings {
-    std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_json(settings_path()).unwrap_or_default()
+}
+
+pub fn read_settings() -> Option<Settings> {
+    read_json(settings_path())
 }
 
 pub fn save_settings(s: &Settings) -> Result<()> {
     write_atomic(settings_path(), &serde_json::to_string_pretty(s)?)
 }
 
-fn write_atomic(path: PathBuf, content: &str) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
+/// `ours`, with everything we didn't change (compared with `before`) from `theirs`.
+pub fn merge_settings(ours: &Settings, before: &Settings, theirs: Settings) -> Settings {
+    use serde_json::{to_value, Value};
+    let (Ok(Value::Object(mut o)), Ok(Value::Object(b)), Ok(Value::Object(t))) = (to_value(ours), to_value(before), to_value(&theirs)) else { return ours.clone() };
+    for (k, v) in &mut o {
+        if Some(&*v) == b.get(k) {
+            if let Some(x) = t.get(k) {
+                *v = x.clone();
+            }
+        }
+    }
+    serde_json::from_value(Value::Object(o)).unwrap_or_else(|_| ours.clone())
+}
+
+pub fn write_atomic(path: PathBuf, content: &str) -> Result<()> {
+    // Several windows can be open, each a program of its own.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, content).with_context(|| format!("writing {}", tmp.display()))?;
     #[cfg(unix)]
     {
@@ -199,12 +312,11 @@ fn history_path() -> PathBuf {
 }
 
 pub fn load_history() -> Vec<Bookmark> {
-    let mut v: Vec<Bookmark> = std::fs::read_to_string(history_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    v.iter_mut().for_each(Bookmark::migrate);
-    v
+    read_list(history_path(), true).unwrap_or_default()
+}
+
+pub fn read_history() -> Option<Vec<Bookmark>> {
+    read_list(history_path(), false)
 }
 
 pub fn save_history(list: &[Bookmark]) -> Result<()> {

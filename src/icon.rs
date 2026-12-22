@@ -30,6 +30,6 @@ mod tests {
     fn embedded_icons_decode() {
         let i = super::icon_data();
         assert_eq!((i.width, i.height), (256, 256));
-        assert_eq!(super::logo_image().size(), [128, 128]);
+        assert_eq!(super::logo_image().resolution(), [128, 128]);
     }
 }

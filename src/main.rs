@@ -2,18 +2,34 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod claims;
+mod clock;
 mod cloud;
+mod copy;
 mod dnd;
+mod download;
 mod edgetest;
+mod files;
 mod ftp;
+mod ftp_conn;
+mod ftp_list;
 mod icon;
 mod icons;
+mod known_hosts;
+mod limits;
+mod mime;
 mod model;
+mod names;
+mod net;
+mod objects;
 mod remote;
+mod resume;
 mod selftest;
 mod sftp;
 mod store;
+mod sync;
 mod transfers;
+mod upload;
 mod webdav;
 
 fn main() -> eframe::Result<()> {
@@ -34,6 +50,12 @@ fn main() -> eframe::Result<()> {
     }
     if args.get(1).map(|a| a == "--version" || a == "-V").unwrap_or(false) {
         println!("CyberTux {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.get(1).map(|a| a == "--help" || a == "-h").unwrap_or(false) {
+        println!("CyberTux {}: file transfers over SFTP, FTP, WebDAV and cloud storage\n", env!("CARGO_PKG_VERSION"));
+        println!("Usage: cybertux [address]        for example: cybertux sftp://me@example.com/var/www");
+        println!("       cybertux --version");
         return Ok(());
     }
     if args.get(1).map(|a| a == "--edgetest").unwrap_or(false) {
@@ -61,6 +83,8 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // `cybertux sftp://me@host/folder`
+    let open = args.get(1).filter(|a| a.contains("://")).cloned();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("CyberTux")
@@ -88,7 +112,7 @@ fn main() -> eframe::Result<()> {
     let res = eframe::run_native(
         "CyberTux",
         options,
-        Box::new(move |cc| Ok(Box::new(app::CyberTuxApp::new(cc, handle)))),
+        Box::new(move |cc| Ok(Box::new(app::CyberTuxApp::new(cc, handle, open)))),
     );
     // The main window is gone: end the process now. Don't wait for background work
     // (open connections, file dialogs, worker threads) that could keep it alive
@@ -101,9 +125,15 @@ fn main() -> eframe::Result<()> {
     }
     app::dbg_log("transfers cleaned up");
     rt.shutdown_timeout(std::time::Duration::from_millis(300));
+    resume::leave();
     app::dbg_log("exiting");
     if let Err(e) = res {
         eprintln!("CyberTux: {e}");
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("CyberTux")
+            .set_description(format!("CyberTux could not open its window. It needs a graphics driver with OpenGL 2 or newer.\n\n{e}"))
+            .show();
         std::process::exit(1);
     }
     std::process::exit(0)

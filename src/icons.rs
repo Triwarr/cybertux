@@ -35,6 +35,13 @@ pub enum Icon {
     Caret,
     SortUp,
     SortDown,
+    Sync,
+    Home,
+    TwoPanes,
+    Trash,
+    ArrowUp,
+    ArrowDown,
+    Copy,
 }
 
 struct Pen<'a> {
@@ -162,23 +169,27 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([pen.at(0.62, 0.62), pen.at(0.86, 0.86)], Stroke::new(w * 1.5, color));
         }
         Icon::Folder | Icon::ShowFolder => {
-            let back = Color32::from_rgb(0xe0, 0xa8, 0x2e);
-            let front = Color32::from_rgb(0xff, 0xc8, 0x3d);
+            let (mut back, mut front) = (Color32::from_rgb(0xe0, 0xa8, 0x2e), Color32::from_rgb(0xff, 0xc8, 0x3d));
+            if icon == Icon::ShowFolder && color == pal::disabled() {
+                (back, front) = (color.gamma_multiply(0.6), color.gamma_multiply(0.4));
+            }
             pen.filled(&[(0.06, 0.20), (0.40, 0.20), (0.48, 0.30), (0.94, 0.30), (0.94, 0.84), (0.06, 0.84)], back);
             pen.filled(&[(0.06, 0.38), (0.94, 0.38), (0.94, 0.84), (0.06, 0.84)], front);
             if icon == Icon::ShowFolder {
-                let s = Stroke::new(w, pal::ink());
-                painter.circle_stroke(pen.at(0.52, 0.58), 0.13 * pen.u(), s);
-                painter.line_segment([pen.at(0.61, 0.68), pen.at(0.74, 0.80)], Stroke::new(w * 1.4, pal::ink()));
+                // Dark on the yellow folder, in both themes.
+                let ink = Color32::from_gray(60);
+                painter.circle_stroke(pen.at(0.52, 0.58), 0.13 * pen.u(), Stroke::new(w, ink));
+                painter.line_segment([pen.at(0.61, 0.68), pen.at(0.74, 0.80)], Stroke::new(w * 1.4, ink));
             }
         }
         Icon::File | Icon::OpenFile => {
-            let edge = pal::edge();
+            let edge = if color == pal::disabled() { color } else { pal::edge() };
             let s = Stroke::new(w * 0.8, edge);
             let v: Vec<Pos2> = [(0.20, 0.08), (0.62, 0.08), (0.82, 0.28), (0.82, 0.92), (0.20, 0.92)].iter().map(|&(x, y)| pen.at(x, y)).collect();
             painter.add(PathShape::convex_polygon(v, bg, s));
             painter.add(PathShape::line(vec![pen.at(0.62, 0.08), pen.at(0.62, 0.28), pen.at(0.82, 0.28)], s));
             if icon == Icon::OpenFile {
+                // In the button's own colour, so it turns grey when there's nothing to open.
                 pen.line(&[(0.32, 0.50), (0.70, 0.50)]);
                 pen.line(&[(0.32, 0.64), (0.70, 0.64)]);
                 pen.line(&[(0.32, 0.78), (0.56, 0.78)]);
@@ -217,6 +228,40 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Caret => pen.filled(&[(0.22, 0.36), (0.78, 0.36), (0.5, 0.68)], color),
         Icon::SortUp => pen.filled(&[(0.25, 0.65), (0.75, 0.65), (0.5, 0.35)], color),
         Icon::SortDown => pen.filled(&[(0.25, 0.35), (0.75, 0.35), (0.5, 0.65)], color),
+        Icon::Sync => {
+            for (a0, a1) in [(-PI * 0.95, -PI * 0.15), (PI * 0.05, PI * 0.85)] {
+                let v = pen.arc(0.5, 0.5, 0.36, a0, a1);
+                let n = v.len();
+                let dir = v[n - 1] - v[n - 2];
+                pen.arrow_head(v[n - 1] + dir.normalized() * w * 2.5, dir, 0.22 * pen.u());
+            }
+        }
+        Icon::Home => {
+            pen.line(&[(0.08, 0.52), (0.5, 0.14), (0.92, 0.52)]);
+            pen.line(&[(0.20, 0.44), (0.20, 0.86), (0.80, 0.86), (0.80, 0.44)]);
+            pen.line(&[(0.42, 0.86), (0.42, 0.60), (0.58, 0.60), (0.58, 0.86)]);
+        }
+        Icon::Copy => {
+            pen.line(&[(0.34, 0.30), (0.34, 0.12), (0.86, 0.12), (0.86, 0.68), (0.66, 0.68)]);
+            pen.closed(&[(0.14, 0.32), (0.64, 0.32), (0.64, 0.88), (0.14, 0.88)], Color32::TRANSPARENT);
+        }
+        Icon::TwoPanes => {
+            pen.closed(&[(0.10, 0.18), (0.90, 0.18), (0.90, 0.82), (0.10, 0.82)], Color32::TRANSPARENT);
+            pen.line(&[(0.5, 0.18), (0.5, 0.82)]);
+        }
+        Icon::Trash => {
+            pen.line(&[(0.16, 0.26), (0.84, 0.26)]);
+            pen.line(&[(0.38, 0.26), (0.38, 0.14), (0.62, 0.14), (0.62, 0.26)]);
+            pen.line(&[(0.24, 0.26), (0.30, 0.88), (0.70, 0.88), (0.76, 0.26)]);
+            pen.line(&[(0.42, 0.42), (0.44, 0.72)]);
+            pen.line(&[(0.58, 0.42), (0.56, 0.72)]);
+        }
+        Icon::ArrowUp | Icon::ArrowDown => {
+            let up = icon == Icon::ArrowUp;
+            let (tip, end) = if up { (0.10, 0.88) } else { (0.90, 0.12) };
+            pen.line(&[(0.5, end), (0.5, if up { 0.30 } else { 0.70 })]);
+            pen.arrow_head(pen.at(0.5, tip), Vec2::new(0.0, if up { -1.0 } else { 1.0 }), 0.34 * pen.u());
+        }
     }
 }
 
@@ -259,8 +304,6 @@ pub mod pal {
     /// Secondary text.
     pub fn muted() -> Color32 { pick(Color32::from_gray(0x60), Color32::from_gray(0xa8)) }
     pub fn disabled() -> Color32 { pick(Color32::from_gray(175), Color32::from_gray(95)) }
-    /// Dark details inside icons (magnifier handle, …).
-    pub fn ink() -> Color32 { pick(Color32::from_gray(60), Color32::from_gray(200)) }
     pub fn edge() -> Color32 { pick(Color32::from_gray(140), Color32::from_gray(150)) }
     /// Accent for icons and links.
     pub fn accent() -> Color32 { pick(Color32::from_rgb(0x00, 0x78, 0xd4), Color32::from_rgb(0x4c, 0xb0, 0xff)) }

@@ -150,6 +150,10 @@ pub struct Bookmark {
     /// Store the password / key passphrase in the system keyring.
     #[serde(default = "yes")]
     pub save_secret: bool,
+    /// FTP: time zone of the dates the server shows. Empty: find out; "here": the same as
+    /// this computer's; otherwise minutes ahead of UTC.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub timezone: String,
 }
 
 fn yes() -> bool {
@@ -175,6 +179,7 @@ impl Default for Bookmark {
             bucket_id: String::new(),
             accept_invalid_certs: false,
             save_secret: true,
+            timezone: String::new(),
         }
     }
 }
@@ -205,7 +210,8 @@ impl Bookmark {
         if self.protocol.is_cloud() {
             format!("{} · {}", self.protocol.short(), self.host_display())
         } else {
-            format!("{} · {}:{}", self.protocol.short(), self.host, self.port)
+            let port = if self.port == 0 || self.port == self.protocol.default_port() { String::new() } else { format!(":{}", self.port) };
+            format!("{} · {}{port}", self.protocol.short(), self.host)
         }
     }
 
@@ -284,6 +290,8 @@ pub struct RemoteEntry {
     pub permissions: Option<u32>,
     /// A symbolic link (SFTP/FTP). Links are deleted as links and never recursed into.
     pub is_link: bool,
+    /// How exact `modified` is, in seconds (some FTP servers only report minutes or days).
+    pub prec: u32,
 }
 
 /// Normalise a remote path to `/a/b` form (no trailing slash, `/` for root).
@@ -331,8 +339,9 @@ pub fn local_name(name: &str) -> String {
         s.truncate(keep);
         s.push_str(&"_".repeat(tail));
         let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+        let number = |s: &str| s.chars().count() == 1 && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'));
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || stem.strip_prefix("COM").or(stem.strip_prefix("LPT")).is_some_and(number);
         if reserved {
             s.insert(0, '_');
         }
@@ -343,6 +352,31 @@ pub fn local_name(name: &str) -> String {
     s
 }
 
+/// `file (3).txt`
+pub fn numbered(name: &str, i: u32) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    format!("{stem} ({i}){ext}")
+}
+
+/// The first of `file.txt`, `file (1).txt`, `file (2).txt`, … that isn't taken.
+pub fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_string();
+    }
+    (1u32..).map(|i| numbered(name, i)).find(|n| !taken(n)).unwrap()
+}
+
+/// Like `unique_name`, for a folder: `v1.2` becomes `v1.2 (1)`.
+pub fn unique_dir_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_string();
+    }
+    (1u32..).map(|i| format!("{name} ({i})")).find(|n| !taken(n)).unwrap()
+}
+
 /// A server-relative path (`a/b/c`) as a safe local relative path.
 pub fn local_rel(rel: &str) -> std::path::PathBuf {
     rel.split('/').filter(|c| !c.is_empty()).map(local_name).collect()
@@ -350,6 +384,17 @@ pub fn local_rel(rel: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unique_names() {
+        let taken = ["a.txt", "a (1).txt", "noext", ".hidden", "x.tar.gz"];
+        let f = |n: &str| unique_name(n, |c| taken.contains(&c));
+        assert_eq!(f("b.txt"), "b.txt");
+        assert_eq!(f("a.txt"), "a (2).txt");
+        assert_eq!(f("noext"), "noext (1)");
+        assert_eq!(f(".hidden"), ".hidden (1)");
+        assert_eq!(f("x.tar.gz"), "x.tar (1).gz");
+    }
+
     #[test]
     fn local_names_are_safe() {
         assert_eq!(local_name("report.pdf"), "report.pdf");
@@ -555,6 +600,17 @@ pub fn parse_url_secret(input: &str, current: Option<Protocol>) -> Option<(Bookm
         bm.username = u;
     }
     Some((bm, pass.filter(|p| !p.is_empty())))
+}
+
+pub fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 pub fn pct_decode(s: &str) -> String {
