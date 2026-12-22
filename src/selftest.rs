@@ -902,7 +902,11 @@ async fn watch_test(b: &Bench<'_>, there: &str, here: &Path) -> Result<()> {
             let want: HashSet<(String, u64)> = want.into_iter().map(|(n, s)| (n.to_string(), s)).collect();
             let t0 = Instant::now();
             loop {
-                let got = look().await?;
+                // (A server on Windows can refuse this while something in there is being deleted.)
+                let got = match look().await {
+                    Err(e) if t0.elapsed() > Duration::from_secs(25) => return Err(e),
+                    got => got.unwrap_or_default(),
+                };
                 if got == want && *status.lock().unwrap() == "Up to date" {
                     return Ok(());
                 }
