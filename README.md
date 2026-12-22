@@ -266,3 +266,9 @@ CyberTux is free software, released under the [GNU General Public License v3.0 o
 
 CyberTux is written from scratch and contains no Cyberduck code. It is not affiliated with or
 endorsed by iterate GmbH, the makers of Cyberduck.
+
+---
+
+<p align="center">
+  <a href="https://www.opensourcealternatives.to"><img src="https://www.opensourcealternatives.to/badge-osa.svg" alt="As seen on Open Source Alternatives"></a>
+</p>
