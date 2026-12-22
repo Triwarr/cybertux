@@ -53,6 +53,18 @@ jobs:
           ./appimagetool --appimage-extract >/dev/null
           OUT=CyberTux-x86_64.AppImage packaging/linux/build-appimage.sh target/release/cybertux "$PWD/squashfs-root/AppRun"
           ./CyberTux-x86_64.AppImage --appimage-extract-and-run --version
+      # A stand-in for GitHub offers this same archive as version 99.0.0.
+      - name: Test updating
+        run: |
+          mkdir -p "$RUNNER_TEMP/hub" "$RUNNER_TEMP/old"
+          cp CyberTux-linux-x86_64.tar.gz "$RUNNER_TEMP/hub"
+          cp target/release/cybertux "$RUNNER_TEMP/old/cybertux"
+          echo "not the original" >> "$RUNNER_TEMP/old/cybertux"
+          python3 packaging/ci/release_server.py 21800 99.0.0 "$RUNNER_TEMP/hub" &
+          sleep 2
+          CYBERTUX_UPDATE_SERVER=http://127.0.0.1:21800 "$RUNNER_TEMP/old/cybertux" --update
+          cmp target/release/cybertux "$RUNNER_TEMP/old/cybertux"
+          kill %1
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -127,6 +139,44 @@ jobs:
           Start-Sleep -Seconds 5
           if (Test-Path "$dir\CyberTux.exe") { throw "uninstaller left CyberTux.exe behind" }
           Write-Output "installer, program and uninstaller OK"
+      # A stand-in for GitHub offers these same files as version 99.0.0.
+      - name: Test updating
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\hub" | Out-Null
+          Copy-Item dist\CyberTux-Setup.exe, dist\CyberTux-Windows-Portable.zip "$env:RUNNER_TEMP\hub"
+          Start-Process python -ArgumentList "packaging\ci\release_server.py", "21800", "99.0.0", "$env:RUNNER_TEMP\hub" -NoNewWindow
+          Start-Sleep -Seconds 4
+          $env:CYBERTUX_UPDATE_SERVER = "http://127.0.0.1:21800"
+          function Update([string]$exe) {
+            $p = Start-Process -FilePath $exe -ArgumentList "--update" -PassThru -NoNewWindow -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+            if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "the update hangs" }
+            Get-Content out.txt, err.txt
+            if ($p.ExitCode -ne 0) { throw "updating $exe failed with exit code $($p.ExitCode)" }
+          }
+          # Portable: the program is replaced while it runs.
+          $port = "$env:RUNNER_TEMP\portable\CyberTux"
+          Update "$port\CyberTux.exe"
+          if (@(Get-ChildItem "$port\CyberTux.exe.*.old").Count -ne 1) { throw "the portable program wasn't replaced" }
+          $p = Start-Process "$port\CyberTux.exe" -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "the replaced program doesn't start" }
+          # Installed: the installer runs once the program has ended, and doesn't ask anything.
+          $dir = "$env:LOCALAPPDATA\Programs\CyberTux"
+          Start-Process dist\CyberTux-Setup.exe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/NORESTART" -Wait
+          Set-Content "$dir\LICENSE.txt" "old version"
+          Update "$dir\CyberTux.exe"
+          for ($i = 0; $i -lt 60 -and (Select-String -Quiet "old version" "$dir\LICENSE.txt"); $i++) { Start-Sleep 1 }
+          if (Select-String -Quiet "old version" "$dir\LICENSE.txt") { throw "the installer didn't update CyberTux" }
+          Start-Sleep 5
+          if (Get-Process CyberTux -ErrorAction SilentlyContinue) { throw "started without being asked to" }
+          # From the window, CyberTux starts again afterwards.
+          Remove-Item Env:CYBERTUX_UPDATE_SERVER
+          $setup = Start-Process dist\CyberTux-Setup.exe -ArgumentList "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/relaunch=1", "/CURRENTUSER" -PassThru
+          for ($i = 0; $i -lt 60 -and -not ($new = Get-Process CyberTux -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+          if (-not $new) { throw "CyberTux didn't start again after the update" }
+          $new | Stop-Process -Force
+          Start-Sleep 3
+          Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          Write-Output "updating OK"
       # What the program looks like on Windows. The build machine has no graphics card, so
       # Mesa's software OpenGL goes next to a copy of the program.
       - name: Take a picture of the window

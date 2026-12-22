@@ -228,6 +228,10 @@ impl CyberTuxApp {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues")));
                 }
                 ui.separator();
+                if item(ui, true, &self.update_menu_text(), "") {
+                    acts.push(Action::Update);
+                }
+                ui.separator();
                 if item(ui, true, "About CyberTux", "") {
                     acts.push(Action::About);
                 }

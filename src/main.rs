@@ -29,6 +29,7 @@ mod sftp;
 mod store;
 mod sync;
 mod transfers;
+mod update;
 mod upload;
 mod webdav;
 
@@ -39,6 +40,8 @@ fn main() -> eframe::Result<()> {
         .build()
         .expect("tokio runtime");
 
+    // Before anything can replace the program's file.
+    update::program();
     let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
     if args.len() > 1 {
@@ -55,8 +58,22 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(|a| a == "--help" || a == "-h").unwrap_or(false) {
         println!("CyberTux {}: file transfers over SFTP, FTP, WebDAV and cloud storage\n", env!("CARGO_PKG_VERSION"));
         println!("Usage: cybertux [address]        for example: cybertux sftp://me@example.com/var/www");
+        println!("       cybertux --update         get the latest version");
         println!("       cybertux --version");
         return Ok(());
+    }
+    if args.get(1).map(|a| a == "--update").unwrap_or(false) {
+        update::clean();
+        match rt.block_on(update::in_terminal()) {
+            Ok(()) => {
+                update::start_next();
+                std::process::exit(0)
+            }
+            Err(e) => {
+                eprintln!("CyberTux: {}", net::plain(&e));
+                std::process::exit(1);
+            }
+        }
     }
     if args.get(1).map(|a| a == "--edgetest").unwrap_or(false) {
         let url = args.get(2).cloned().unwrap_or_default();
@@ -126,6 +143,9 @@ fn main() -> eframe::Result<()> {
     app::dbg_log("transfers cleaned up");
     rt.shutdown_timeout(std::time::Duration::from_millis(300));
     resume::leave();
+    if res.is_ok() {
+        update::start_next();
+    }
     app::dbg_log("exiting");
     if let Err(e) = res {
         eprintln!("CyberTux: {e}");

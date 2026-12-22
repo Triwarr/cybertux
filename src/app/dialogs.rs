@@ -78,6 +78,7 @@ impl CyberTuxApp {
     pub(super) fn dialogs(&mut self, ctx: &egui::Context, acts: &mut Vec<Action>) {
         // Windows first, then what has to be answered before going on.
         self.about_window(ctx);
+        self.update_window(ctx);
         self.prefs_window(ctx);
         self.info_window(ctx);
         self.bookmark_window(ctx, acts);
@@ -447,7 +448,10 @@ impl CyberTuxApp {
             clicked = buttons(ui, "Quit", Some(danger_fill()), &["Keep Running"]);
         });
         match answer(clicked, false, press.esc) {
-            Some(false) => self.quit_confirm = false,
+            Some(false) => {
+                self.quit_confirm = false;
+                crate::update::not_at_exit();
+            }
             // Or everything has finished while the question was open.
             a => {
                 if a == Some(true) || self.can_quit() {

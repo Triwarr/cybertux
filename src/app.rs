@@ -10,6 +10,7 @@ mod menus;
 mod nav;
 mod queue_ui;
 mod sync_ui;
+mod update_ui;
 mod widgets;
 mod windows;
 
@@ -27,6 +28,7 @@ use local_pane::{LocalEntry, LocalPane};
 use edit::{clean_old_copies, EditWatch};
 use nav::{name_field, Clip, Keys};
 use sync_ui::SyncDialog;
+use update_ui::{News, Updates};
 use widgets::*;
 use windows::window_id;
 use egui::{
@@ -124,6 +126,7 @@ enum Event {
     PickedSettingsDir(PathBuf),
     /// Something to show: in the status bar, or (true) as an error.
     Tell(String, bool),
+    Update(u64, News),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,6 +158,7 @@ enum PrefsTab {
     Transfers,
     Bandwidth,
     Connection,
+    Update,
 }
 
 /// What a name is asked for.
@@ -340,6 +344,7 @@ enum Dlg {
     Info,
     Prefs,
     About,
+    Update,
 }
 
 /// Enter and Esc, as far as they're meant for a dialog.
@@ -417,6 +422,8 @@ enum Action {
     SetView(View),
     ShowTransfers,
     Preferences,
+    /// Look for a newer version, or go on with the update.
+    Update,
     About,
     SelectAll,
     /// Mark items to be moved with Paste.
@@ -570,6 +577,7 @@ pub struct CyberTuxApp {
     remote_rect: egui::Rect,
     sync_dlg: Option<SyncDialog>,
     watches: Vec<sync::Watch>,
+    updates: Updates,
 }
 
 impl CyberTuxApp {
@@ -673,7 +681,9 @@ impl CyberTuxApp {
             remote_rect: egui::Rect::NOTHING,
             sync_dlg: None,
             watches: Vec::new(),
+            updates: Updates::default(),
         };
+        app.check_at_start();
         if app.settings.local_pane {
             app.local_go(app.local.dir.clone());
         }
@@ -722,6 +732,7 @@ impl CyberTuxApp {
     fn windows_open(&self) -> Vec<Dlg> {
         let all = [
             (self.about_open, Dlg::About),
+            (self.updates.open, Dlg::Update),
             (self.prefs_open, Dlg::Prefs),
             (self.info_dlg.is_some(), Dlg::Info),
             (self.bm_editor.is_some(), Dlg::Editor),
@@ -1439,6 +1450,7 @@ impl CyberTuxApp {
                 }
                 Event::Tell(msg, true) => self.error = Some((msg, false)),
                 Event::Tell(msg, false) => self.say(msg),
+                Event::Update(id, news) => self.update_news(id, news),
                 Event::Connected { gen, bm, remote, start, login } => {
                     if gen != self.conn_gen {
                         // Cancelled in the meantime.
@@ -2006,6 +2018,7 @@ impl CyberTuxApp {
             Action::ShowTransfers => self.transfers_open = !self.transfers_open,
             Action::Preferences => self.prefs_open = true,
             Action::About => self.about_open = true,
+            Action::Update => self.update_asked(),
             Action::Cut(items) => self.clip(items, true),
             Action::Copy(items) => self.clip(items, false),
             Action::Paste(dest) => self.paste(dest),
@@ -2131,6 +2144,7 @@ impl CyberTuxApp {
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(6));
             crate::resume::leave();
+            crate::update::start_next();
             std::process::exit(0);
         });
     }

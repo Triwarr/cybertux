@@ -84,6 +84,7 @@ impl CyberTuxApp {
                     ui.selectable_value(&mut self.prefs_tab, PrefsTab::Transfers, "Transfers");
                     ui.selectable_value(&mut self.prefs_tab, PrefsTab::Bandwidth, "Bandwidth");
                     ui.selectable_value(&mut self.prefs_tab, PrefsTab::Connection, "Connection");
+                    ui.selectable_value(&mut self.prefs_tab, PrefsTab::Update, "Update");
                 });
                 ui.separator();
                 let s = &mut self.settings;
@@ -128,6 +129,14 @@ impl CyberTuxApp {
                             changed |= ui.add(egui::DragValue::new(&mut s.retries).range(0..=20)).changed();
                         });
                         ui.label(RichText::new("When the connection is lost during a transfer, CyberTux connects again and continues. It doesn't give up as long as each attempt gets further.").small().color(muted()));
+                    }
+                    PrefsTab::Update => {
+                        changed |= ui.checkbox(&mut s.check_updates, "Look for a newer version when CyberTux starts").changed();
+                        ui.label(RichText::new("This asks GitHub which version is the latest. Nothing about you or your servers is sent, and nothing is downloaded until you choose to.").small().color(muted()));
+                        ui.add_space(4.0);
+                        if ui.button("  Check Now  ").clicked() {
+                            self.pending_actions.push(Action::Update);
+                        }
                     }
                 }
             });

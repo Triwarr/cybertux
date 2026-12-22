@@ -50,6 +50,11 @@ pub struct Settings {
     /// Folders synchronized before, most recent first.
     #[serde(default)]
     pub sync: Vec<SyncPair>,
+    /// Look for a newer version at the start, and which one the user doesn't want.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+    #[serde(default)]
+    pub skip_update: String,
 }
 
 fn yes() -> bool {
@@ -141,6 +146,8 @@ impl Default for Settings {
             columns: columns(),
             local_columns: local_columns(),
             sync: Vec::new(),
+            check_updates: true,
+            skip_update: String::new(),
         }
     }
 }

@@ -50,6 +50,12 @@ It can also keep folders in sync, and show your own files next to the server's i
 | 🪟 **Windows** installer | [**CyberTux-Setup.exe**](https://github.com/Triwarr/cybertux/releases/latest/download/CyberTux-Setup.exe) | Installs CyberTux with a Start-menu entry and an uninstaller. |
 | 🪟 Windows portable | [CyberTux-Windows-Portable.zip](https://github.com/Triwarr/cybertux/releases/latest/download/CyberTux-Windows-Portable.zip) | Unzip anywhere (even a USB stick) and run `CyberTux.exe`. Settings stay in the folder. |
 
+**Updating:** CyberTux looks for a newer version when it starts, and asks before it downloads
+anything. You can also do it yourself: **Help → Download Latest Version…**, or `cybertux --update`
+in a terminal. Your bookmarks and settings stay as they are. The check only asks GitHub which
+version is the latest; you can turn it off in Preferences → Update. (Installed by a package manager?
+Then the new version is saved in your downloads folder instead.)
+
 All downloads are on the [Releases page](https://github.com/Triwarr/cybertux/releases). Every
 release is built automatically by GitHub from the source code in this repository.
 

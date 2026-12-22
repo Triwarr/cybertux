@@ -325,8 +325,8 @@ impl CyberTuxApp {
     /// File → New Browser: another window, for another server.
     pub(super) fn new_window(&mut self) {
         // The program inside an AppImage can't be started by itself.
-        let program = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()).map_or_else(std::env::current_exe, Ok);
-        let started = program.and_then(|p| std::process::Command::new(p).spawn());
+        let start = |mut c: std::process::Command| c.env("CYBERTUX_NEW_WINDOW", "1").spawn();
+        let started = crate::update::start_command().ok_or_else(|| std::io::Error::other("the program isn't there")).and_then(start);
         match started {
             // Wait for it in the background, so it doesn't stay behind as a zombie process.
             Ok(mut child) => drop(std::thread::spawn(move || child.wait())),

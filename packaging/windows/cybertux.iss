@@ -1,5 +1,5 @@
 ; Inno Setup script for the CyberTux Windows installer.
-; Build: iscc /DAppVersion=0.6.0 /DSourceExe=path\to\cybertux.exe packaging\windows\cybertux.iss
+; Build: iscc /DAppVersion=0.6.1 /DSourceExe=path\to\cybertux.exe packaging\windows\cybertux.iss
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -50,3 +50,11 @@ Name: "{autodesktop}\CyberTux"; Filename: "{app}\CyberTux.exe"; Tasks: desktopic
 
 [Run]
 Filename: "{app}\CyberTux.exe"; Description: "{cm:LaunchProgram,CyberTux}"; Flags: nowait postinstall skipifsilent
+; After an update from within CyberTux (it runs this installer with /SILENT /relaunch=1).
+Filename: "{app}\CyberTux.exe"; Flags: nowait runasoriginaluser; Check: Relaunch
+
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
+end;

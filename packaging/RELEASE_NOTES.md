@@ -10,7 +10,16 @@
 Windows may show "Windows protected your PC" the first time, because the program isn't signed
 with a paid certificate: click **More info → Run anyway**.
 
-## What's new in 0.6.0
+## What's new in 0.6.1
+
+- CyberTux tells you when there's a newer version, and can download and install it for you. It
+  checks when it starts (you can turn that off in Preferences → Update) and never downloads
+  anything without asking.
+- **Help → Download Latest Version…** does it whenever you like, and so does `cybertux --update`.
+
+**Do you have 0.6.0 or older?** Download this version once by hand; after that it goes by itself.
+
+## What was new in 0.6.0
 
 **Synchronize folders** (File → Synchronize…)
 - Upload, Download or Mirror, with a list of every change before anything happens. Untick what
