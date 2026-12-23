@@ -25,12 +25,6 @@ pub struct Release {
     sha256: String,
 }
 
-impl Release {
-    pub fn page(&self) -> String {
-        format!("{RELEASES}/tag/v{}", self.version)
-    }
-}
-
 /// How this copy of the program can be replaced by a newer one.
 // (No system has all of them.)
 #[allow(dead_code)]
@@ -167,7 +161,7 @@ fn numbers(v: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(n)
 }
 
-fn is_newer(v: &str, than: &str) -> bool {
+pub fn is_newer(v: &str, than: &str) -> bool {
     matches!((numbers(v), numbers(than)), (Some(a), Some(b)) if a > b)
 }
 
@@ -199,6 +193,18 @@ pub async fn check() -> Result<Option<Release>> {
     };
     let sha256 = checksum(&sums, file).with_context(|| format!("CyberTux {version} isn't complete yet. Try again in a few minutes."))?;
     Ok(Some(Release { version, file, sha256 }))
+}
+
+/// What changed up to a version, in the words of its CHANGELOG.md.
+pub async fn changelog(version: &str) -> Result<String> {
+    let resp = client()?.get(format!("{}/download/v{version}/CHANGELOG.md", base())).send().await.and_then(|r| r.error_for_status()).map_err(unreachable)?;
+    let mut text = Vec::new();
+    let mut body = resp.bytes_stream();
+    while let Some(piece) = body.next().await {
+        text.extend_from_slice(&piece.map_err(unreachable)?);
+        ensure!(text.len() < 1 << 20, "it's too long");
+    }
+    Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
 fn sha256(p: &Path) -> Result<String> {

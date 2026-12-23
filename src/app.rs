@@ -3,6 +3,7 @@
 //! search, the file browser, a status bar and a separate Transfers window.
 
 mod browser;
+mod changelog_ui;
 mod dialogs;
 mod edit;
 mod local_pane;
@@ -24,6 +25,7 @@ use crate::sftp::HostKeyIssue;
 use crate::store::{self, OverwriteMode, Settings};
 use crate::sync;
 use crate::transfers::{CopyJob, Job, Kind, Notify, Queue, Request, Status, SyncJob, Transfer};
+use changelog_ui::Changelog;
 use local_pane::{LocalEntry, LocalPane};
 use edit::{clean_old_copies, EditWatch};
 use nav::{name_field, Clip, Keys};
@@ -127,6 +129,7 @@ enum Event {
     /// Something to show: in the status bar, or (true) as an error.
     Tell(String, bool),
     Update(u64, News),
+    Changelog(u64, Result<String, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -345,6 +348,7 @@ enum Dlg {
     Prefs,
     About,
     Update,
+    Changelog,
 }
 
 /// Enter and Esc, as far as they're meant for a dialog.
@@ -424,6 +428,8 @@ enum Action {
     Preferences,
     /// Look for a newer version, or go on with the update.
     Update,
+    /// What's new, also in the version that can be downloaded.
+    Changelog,
     About,
     SelectAll,
     /// Mark items to be moved with Paste.
@@ -581,6 +587,7 @@ pub struct CyberTuxApp {
     sync_dlg: Option<SyncDialog>,
     watches: Vec<sync::Watch>,
     updates: Updates,
+    changelog: Changelog,
 }
 
 impl CyberTuxApp {
@@ -687,6 +694,7 @@ impl CyberTuxApp {
             sync_dlg: None,
             watches: Vec::new(),
             updates: Updates::default(),
+            changelog: Changelog::default(),
         };
         app.check_at_start();
         #[cfg(target_os = "macos")]
@@ -740,6 +748,7 @@ impl CyberTuxApp {
         let all = [
             (self.about_open, Dlg::About),
             (self.updates.open, Dlg::Update),
+            (self.changelog.open, Dlg::Changelog),
             (self.prefs_open, Dlg::Prefs),
             (self.info_dlg.is_some(), Dlg::Info),
             (self.bm_editor.is_some(), Dlg::Editor),
@@ -1458,6 +1467,7 @@ impl CyberTuxApp {
                 Event::Tell(msg, true) => self.error = Some((msg, false)),
                 Event::Tell(msg, false) => self.say(msg),
                 Event::Update(id, news) => self.update_news(id, news),
+                Event::Changelog(id, r) => self.got_changelog(id, r),
                 Event::Connected { gen, bm, remote, start, login } => {
                     if gen != self.conn_gen {
                         // Cancelled in the meantime.
@@ -2026,6 +2036,7 @@ impl CyberTuxApp {
             Action::Preferences => self.prefs_open = true,
             Action::About => self.about_open = true,
             Action::Update => self.update_asked(),
+            Action::Changelog => self.show_changelog(self.newer_version()),
             Action::Cut(items) => self.clip(items, true),
             Action::Copy(items) => self.clip(items, false),
             Action::Paste(dest) => self.paste(dest),

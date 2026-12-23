@@ -223,7 +223,7 @@ jobs:
 
   macos:
     name: macOS (app for Apple and Intel processors)
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -332,13 +332,21 @@ jobs:
           path: out
           pattern: "{linux,windows,macos}"
           merge-multiple: true
-      - name: Checksums
-        run: cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      # CyberTux shows CHANGELOG.md when it offers an update. The page of the release gets the
+      # part about this version.
+      - name: Changelog and checksums
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          awk -v v="$V" '/^## / { on = ($2 == v) } on' CHANGELOG.md | sed "s/^## .*/## What's new in $V/" > new.md
+          test -s new.md
+          { cat packaging/RELEASE_NOTES.md; echo; cat new.md; echo; echo "[Changes in earlier versions](https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.md)"; } > notes.md
+          cp CHANGELOG.md out/
+          cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           name: CyberTux ${{ steps.version.outputs.tag }}
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          body_path: packaging/RELEASE_NOTES.md
+          body_path: notes.md
           prerelease: ${{ contains(steps.version.outputs.tag, '-') }}
           files: out/*

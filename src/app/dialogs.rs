@@ -79,6 +79,7 @@ impl CyberTuxApp {
         // Windows first, then what has to be answered before going on.
         self.about_window(ctx);
         self.update_window(ctx);
+        self.changelog_window(ctx);
         self.prefs_window(ctx);
         self.info_window(ctx);
         self.bookmark_window(ctx, acts);
