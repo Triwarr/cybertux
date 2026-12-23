@@ -19,6 +19,7 @@ env:
 
 jobs:
   linux:
+    if: github.ref_name != 'macos'
     name: Linux (AppImage + tar.gz)
     # Built on an older Ubuntu so the program also runs on older distros.
     runs-on: ubuntu-22.04
@@ -73,6 +74,7 @@ jobs:
             CyberTux-linux-x86_64.tar.gz
 
   windows:
+    if: github.ref_name != 'macos'
     name: Windows (installer + portable)
     runs-on: windows-latest
     steps:
@@ -224,7 +226,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: [macos-15-intel]
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -235,7 +237,7 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: cargo test --release --locked --target aarch64-apple-darwin
+        run: cargo test --release --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
       - name: Build
         if: success() || failure()
         run: |
