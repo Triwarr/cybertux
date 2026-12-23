@@ -6,7 +6,7 @@ name: Build and release
 # Cargo.toml.
 on:
   push:
-    branches: [main, macos]
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -19,7 +19,6 @@ env:
 
 jobs:
   linux:
-    if: github.ref_name != 'macos'
     name: Linux (AppImage + tar.gz)
     # Built on an older Ubuntu so the program also runs on older distros.
     runs-on: ubuntu-22.04
@@ -74,7 +73,6 @@ jobs:
             CyberTux-linux-x86_64.tar.gz
 
   windows:
-    if: github.ref_name != 'macos'
     name: Windows (installer + portable)
     runs-on: windows-latest
     steps:
@@ -221,13 +219,10 @@ jobs:
             dist/CyberTux-Setup.exe
             dist/CyberTux-Windows-Portable.zip
 
+  # GitHub often has no Apple processors free, so an Intel Mac makes the app for both.
   macos:
     name: macOS (app for Apple and Intel processors)
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-15-intel]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15-intel
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -237,90 +232,61 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: |
-          cargo test --release --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+        run: cargo test --release --locked --target x86_64-apple-darwin
       - name: Build
-        if: success() || failure()
         run: |
-          cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
       - name: Package the app
-        if: success() || failure()
         run: |
           packaging/macos/build-app.sh target/{aarch64,x86_64}-apple-darwin/release/cybertux
           dist/CyberTux.app/Contents/MacOS/cybertux --version
           lipo dist/CyberTux.app/Contents/MacOS/cybertux -verify_arch arm64 x86_64
-          softwareupdate --install-rosetta --agree-to-license >/dev/null 2>&1 || true
-          arch -x86_64 dist/CyberTux.app/Contents/MacOS/cybertux --version
       - name: Self-test against local SFTP, FTP, WebDAV and S3 servers
-        if: success() || failure()
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q pyftpdlib wsgidav cheroot "moto[server]"
-          "$RUNNER_TEMP/venv/bin/python" packaging/ci/test_servers.py "$RUNNER_TEMP/srv" >"$RUNNER_TEMP/servers.log" 2>&1 &
-          # macOS has an SFTP server of its own.
-          S="$RUNNER_TEMP/ssh"; mkdir -p "$S"
-          ssh-keygen -q -t ed25519 -N "" -f "$S/host"
-          ssh-keygen -q -t ed25519 -N "" -f "$S/key"
-          cp "$S/key.pub" "$S/allowed"
-          printf '%s\n' "Port 2222" "ListenAddress 127.0.0.1" "HostKey $S/host" "AuthorizedKeysFile $S/allowed" "StrictModes no" "UsePAM no" "PidFile $S/pid" "Subsystem sftp internal-sftp" > "$S/config"
-          /usr/sbin/sshd -f "$S/config"
-          sleep 15
-          curl -sf -X PUT http://127.0.0.1:5000/cbtest
-          B=dist/CyberTux.app/Contents/MacOS/cybertux
-          $B --selftest "sftp://$USER@127.0.0.1:2222" "" auth=key "key=$S/key"
-          eval "$(ssh-agent -s)" && ssh-add -q "$S/key"
-          $B --selftest "sftp://$USER@127.0.0.1:2222" "" auth=agent
-          $B --selftest "ftp://ftpuser@127.0.0.1:2121" 'Ftp!pass'
-          $B --selftest "http://davuser@127.0.0.1:8080/" 'Dav!pass'
-          $B --selftest "s3://cbtest" SK user=AK endpoint=http://127.0.0.1:5000 region=us-east-1
-      # A stand-in for GitHub offers these same files as version 99.0.0.
+        run: packaging/ci/mac_selftest.sh dist/CyberTux.app "$RUNNER_TEMP/srv"
       - name: Test updating
-        if: success() || failure()
-        run: |
-          mkdir -p "$RUNNER_TEMP/hub" "$RUNNER_TEMP/old" "$RUNNER_TEMP/fixed"
-          cp dist/CyberTux-macOS.{zip,dmg} "$RUNNER_TEMP/hub"
-          python3 packaging/ci/release_server.py 21800 99.0.0 "$RUNNER_TEMP/hub" >/dev/null 2>&1 &
-          server=$!
-          curl -sf --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:21800/tag/v99.0.0 >/dev/null
-          export CYBERTUX_UPDATE_SERVER=http://127.0.0.1:21800
-          # The whole app is replaced.
-          ditto dist/CyberTux.app "$RUNNER_TEMP/old/CyberTux.app"
-          touch "$RUNNER_TEMP/old/CyberTux.app/Contents/Resources/old"
-          "$RUNNER_TEMP/old/CyberTux.app/Contents/MacOS/cybertux" --update
-          test ! -e "$RUNNER_TEMP/old/CyberTux.app/Contents/Resources/old"
-          codesign --verify --strict "$RUNNER_TEMP/old/CyberTux.app"
-          "$RUNNER_TEMP/old/CyberTux.app/Contents/MacOS/cybertux" --version
-          test "$(ls -A "$RUNNER_TEMP/old")" = CyberTux.app
-          # Where it can't be, the disk image is saved.
-          ditto dist/CyberTux.app "$RUNNER_TEMP/fixed/CyberTux.app"
-          chmod 555 "$RUNNER_TEMP/fixed"
-          "$RUNNER_TEMP/fixed/CyberTux.app/Contents/MacOS/cybertux" --update
-          cmp dist/CyberTux-macOS.dmg ~/Downloads/CyberTux-macOS-99.0.0.dmg
-          chmod 755 "$RUNNER_TEMP/fixed"
-          kill $server
+        run: packaging/ci/mac_update.sh dist "$RUNNER_TEMP/update"
       - name: Test the window
-        if: success() || failure()
         run: packaging/ci/mac_window.sh dist/CyberTux-macOS.dmg "$RUNNER_TEMP/srv/ftp"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: macos-window-${{ matrix.os }}
+          name: window-macos-intel
           path: mac-*.png
           if-no-files-found: ignore
-      - name: Pictures in the log
-        if: always()
-        run: |
-          for f in mac-*.png; do
-            sips -Z 1500 -s format jpeg -s formatOptions 60 "$f" --out "$f.jpg" >/dev/null
-            echo "PIC $f"; base64 -b 4000 -i "$f.jpg" | sed 's/^/B64 /'; echo "END $f"
-          done
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ matrix.os }}
+          name: macos
           path: |
             dist/CyberTux-macOS.dmg
             dist/CyberTux-macOS.zip
+
+  # The same app on an Apple processor. A release doesn't wait for this.
+  macos-arm:
+    name: macOS on an Apple processor
+    needs: macos
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: dist
+      - name: Self-test against local SFTP, FTP, WebDAV and S3 servers
+        run: |
+          ditto -x -k dist/CyberTux-macOS.zip dist
+          packaging/ci/mac_selftest.sh dist/CyberTux.app "$RUNNER_TEMP/srv"
+      - name: Test updating
+        run: packaging/ci/mac_update.sh dist "$RUNNER_TEMP/update"
+      - name: Test the window
+        run: packaging/ci/mac_window.sh dist/CyberTux-macOS.dmg "$RUNNER_TEMP/srv/ftp"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-macos-apple
+          path: mac-*.png
+          if-no-files-found: ignore
 
   release:
     name: Publish release

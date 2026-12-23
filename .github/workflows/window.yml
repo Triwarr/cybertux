@@ -1,0 +1,32 @@
+name: Mac window (temporary)
+on:
+  push:
+    branches: [macos]
+jobs:
+  window:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-macos-15
+          run-id: 51318562515
+          github-token: ${{ github.token }}
+          path: dist
+      - run: |
+          python3 -m venv v && v/bin/pip install -q pyftpdlib wsgidav cheroot "moto[server]"
+          nohup v/bin/python packaging/ci/test_servers.py "$RUNNER_TEMP/srv" >s.log 2>&1 </dev/null &
+          sleep 15
+          sed -i '' '/busy: Transferring/d' packaging/ci/mac_window.sh
+          packaging/ci/mac_window.sh dist/CyberTux-macOS.dmg "$RUNNER_TEMP/srv/ftp"
+      - name: Pictures in the log
+        if: always()
+        run: |
+          for f in mac-*.png; do
+            sips -Z 1500 -s format jpeg -s formatOptions 60 "$f" --out "$f.jpg" >/dev/null
+            echo "PIC $f"; base64 -b 4000 -i "$f.jpg" | sed 's/^/B64 /'; echo "END $f"
+          done

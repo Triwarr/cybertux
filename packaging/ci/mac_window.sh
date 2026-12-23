@@ -58,7 +58,8 @@ screencapture -x mac-uploaded.png
 key 'key code 51 using command down'
 sleep 1
 screencapture -x mac-delete.png
-key 'key code 36'
+# (Enter does nothing here, on purpose.)
+click 656 382
 wait_for "⌘⌫ doesn't delete" '[ ! -e "$ftp/index.html" ]'
 
 # The menus: with the Control key, and in the window.
@@ -68,6 +69,11 @@ key 'key code 53'
 sleep 0.5
 click 28 43
 screencapture -x mac-menu.png
+key 'key code 53'
+sleep 0.5
+click 284 43
+click 315 139
+screencapture -x mac-news.png
 key 'key code 53'
 sleep 0.5
 
