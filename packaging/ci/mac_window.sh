@@ -31,10 +31,11 @@ hdiutil detach -quiet "$disk"
 # Two panes, with a folder on this Mac.
 site=~/Website
 mkdir -p "$site/images" ~/Library/Application\ Support/io.cybertux.cybertux
-echo "<h1>Hello</h1>" > "$site/index.html"
+# (With the speed limit below, this takes two seconds to upload.)
+yes "<h1>Hello</h1>" | head -c 400000 > "$site/index.html"
 echo x > "$site/日本語 café.txt"
 cat > ~/Library/Application\ Support/io.cybertux.cybertux/settings.json <<J
-{"download_dir":"$site","max_parallel_transfers":3,"show_hidden":false,"confirm_delete":true,"open_transfers":false,"local_pane":true,"local_dir":"$site","check_updates":false}
+{"download_dir":"$site","max_parallel_transfers":3,"show_hidden":false,"confirm_delete":true,"open_transfers":false,"limit_up":200000,"local_pane":true,"local_dir":"$site","check_updates":false}
 J
 
 # A link in another program starts it, and it connects.
