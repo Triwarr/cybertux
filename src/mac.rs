@@ -5,10 +5,10 @@
 //! program at once, also in the middle of a transfer.
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{class, define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
 use std::sync::{Mutex, OnceLock};
 
 /// Something the user wants, but not from a window of ours.
@@ -183,6 +183,40 @@ fn menu(mtm: MainThreadMarker) {
     app.setServicesMenu(Some(&services));
     app.setWindowsMenu(Some(&w));
     app.setMainMenu(Some(&bar));
+}
+
+/// What the program is doing for the user, even when its window can't be seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    No,
+    /// Waiting for changes in files, which have to be uploaded.
+    Watching,
+    /// The Mac shouldn't go to sleep by itself either.
+    Transferring,
+}
+
+/// macOS slows down programs that nobody looks at, unless they say what they're doing.
+pub fn busy(now: Busy) {
+    type Told = Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>;
+    thread_local!(static TOLD: std::cell::RefCell<(Busy, Told)> = const { std::cell::RefCell::new((Busy::No, None)) });
+    TOLD.with_borrow_mut(|(before, told)| {
+        if *before == now {
+            return;
+        }
+        crate::app::dbg_log(&format!("busy: {now:?}"));
+        let info = NSProcessInfo::processInfo();
+        let new = match now {
+            Busy::No => None,
+            Busy::Watching => Some((NSActivityOptions::UserInitiatedAllowingIdleSystemSleep, "Watching files for changes")),
+            Busy::Transferring => Some((NSActivityOptions::UserInitiated, "Transferring files")),
+        };
+        let new = new.map(|(how, why)| info.beginActivityWithOptions_reason(how, &NSString::from_str(why)));
+        if let Some(t) = std::mem::replace(told, new) {
+            // SAFETY: it comes from beginActivityWithOptions_reason, and is ended only once.
+            unsafe { info.endActivity(&t) };
+        }
+        *before = now;
+    });
 }
 
 /// The program's own folder, when it runs from one: /Applications/CyberTux.app

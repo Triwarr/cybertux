@@ -19,7 +19,6 @@ env:
 
 jobs:
   linux:
-    if: github.ref_name != 'macos'
     name: Linux (AppImage + tar.gz)
     # Built on an older Ubuntu so the program also runs on older distros.
     runs-on: ubuntu-22.04
@@ -74,7 +73,6 @@ jobs:
             CyberTux-linux-x86_64.tar.gz
 
   windows:
-    if: github.ref_name != 'macos'
     name: Windows (installer + portable)
     runs-on: windows-latest
     steps:
@@ -300,7 +298,7 @@ jobs:
           kill $server
       - name: Test the window
         if: success() || failure()
-        run: packaging/ci/mac_window.sh dist/CyberTux-macOS.dmg
+        run: packaging/ci/mac_window.sh dist/CyberTux-macOS.dmg "$RUNNER_TEMP/srv/ftp"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -2442,6 +2442,14 @@ impl eframe::App for CyberTuxApp {
         self.handle_events();
         self.poll_edits(false);
         self.closing(ctx);
+        #[cfg(target_os = "macos")]
+        crate::mac::busy(if self.queue.active_count() > 0 {
+            crate::mac::Busy::Transferring
+        } else if !self.edits.is_empty() || !self.watches.is_empty() {
+            crate::mac::Busy::Watching
+        } else {
+            crate::mac::Busy::No
+        });
         if !self.edits.is_empty() || !self.watches.is_empty() || self.queue.active_count() > 0 {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
