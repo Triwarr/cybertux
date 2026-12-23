@@ -226,7 +226,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel]
+        os: [macos-15-intel, macos-15]
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -237,7 +237,8 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: cargo test --release --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+        run: |
+          cargo test --release --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
       - name: Build
         if: success() || failure()
         run: |
