@@ -17,6 +17,8 @@ mod icon;
 mod icons;
 mod known_hosts;
 mod limits;
+#[cfg(target_os = "macos")]
+mod mac;
 mod mime;
 mod model;
 mod names;
@@ -32,6 +34,15 @@ mod transfers;
 mod update;
 mod upload;
 mod webdav;
+
+fn window_icon() -> egui::IconData {
+    // The one in the app bundle is sharper, and follows the user's icon style.
+    #[cfg(target_os = "macos")]
+    if mac::bundle().is_some() {
+        return egui::IconData::default();
+    }
+    icon::icon_data()
+}
 
 fn main() -> eframe::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -108,7 +119,7 @@ fn main() -> eframe::Result<()> {
             .with_app_id("io.cybertux.CyberTux")
             .with_inner_size([1000.0, 640.0])
             .with_min_inner_size([640.0, 400.0])
-            .with_icon(std::sync::Arc::new(icon::icon_data())),
+            .with_icon(std::sync::Arc::new(window_icon())),
         // winit 0.30 has no file drag-and-drop on native Wayland, so run through
         // XWayland, where dropping from Nemo/Dolphin/Nautilus works everywhere.
         // Native Wayland is used when there's no XWayland (no DISPLAY), or with CYBERTUX_WAYLAND=1.
@@ -121,10 +132,18 @@ fn main() -> eframe::Result<()> {
                 b.with_x11();
             }))
         },
+        // Our own menu comes later (see mac.rs).
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(|b| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            b.with_default_menu(false);
+        })),
         // Window size/position: in the portable data folder when running portable.
         persistence_path: store::portable_dir().map(|d| d.join("config").join("window.ron")),
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
+    mac::before_start();
     let handle = rt.handle().clone();
     let res = eframe::run_native(
         "CyberTux",

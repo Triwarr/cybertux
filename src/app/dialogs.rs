@@ -114,7 +114,7 @@ impl CyberTuxApp {
                 pick();
             }
             ui.add_space(4.0);
-            ui.checkbox(&mut form.bm.save_secret, "Save password in system keyring");
+            ui.checkbox(&mut form.bm.save_secret, if cfg!(target_os = "macos") { "Save password in Keychain" } else { "Save password in system keyring" });
             // The message disappears as soon as the form is valid again.
             if d.error.is_some() && form.result().is_ok() {
                 d.error = None;
@@ -169,7 +169,7 @@ impl CyberTuxApp {
                 }
                 ui.end_row();
             });
-            ui.checkbox(&mut p.bm.save_secret, "Save in system keyring");
+            ui.checkbox(&mut p.bm.save_secret, if cfg!(target_os = "macos") { "Save in Keychain" } else { "Save in system keyring" });
             ui.add_space(6.0);
             ui.separator();
             clicked = buttons(ui, "Login", Some(accent_fill()), &["Cancel"]);
@@ -526,7 +526,7 @@ impl CyberTuxApp {
                 if connection_form(ui, &mut form, "e") {
                     pick();
                 }
-                ui.checkbox(&mut form.bm.save_secret, "Save password in system keyring");
+                ui.checkbox(&mut form.bm.save_secret, if cfg!(target_os = "macos") { "Save password in Keychain" } else { "Save password in system keyring" });
                 if let Some(e) = &ed.error {
                     ui.label(RichText::new(e).color(error()));
                 }
@@ -738,7 +738,7 @@ fn connection_form(ui: &mut egui::Ui, f: &mut Form, sfx: &str) -> bool {
             let label = if sftp && f.bm.ssh_auth == SshAuth::PrivateKey { "Key passphrase" } else { f.bm.protocol.secret_label() };
             ui.label(label);
             let hint = match () {
-                _ if f.looking => "asking the system keyring…",
+                _ if f.looking => if cfg!(target_os = "macos") { "asking the Keychain…" } else { "asking the system keyring…" },
                 _ if f.bm.protocol == Protocol::Gcs => "optional",
                 _ => "",
             };

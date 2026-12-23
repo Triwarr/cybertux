@@ -173,8 +173,8 @@ impl CyberTuxApp {
         let text = arboard::Clipboard::new().and_then(|mut c| c.set_text(&text)).is_ok().then_some(text);
         let what = plural(items.len(), "item");
         self.status = match cut {
-            true => format!("Cut {what}. Open the destination folder and choose Paste (Ctrl+V)."),
-            false => format!("Copied {what}. Paste (Ctrl+V) makes a copy in the folder that's open."),
+            true => format!("Cut {what}. Open the destination folder and choose Paste ({}).", keys("Ctrl+V")),
+            false => format!("Copied {what}. Paste ({}) makes a copy in the folder that's open.", keys("Ctrl+V")),
         };
         self.clipboard = Some(Clip::Remote { remote: s.remote.clone(), items, cut, text });
     }
@@ -323,9 +323,9 @@ impl CyberTuxApp {
     }
 
     /// File → New Browser: another window, for another server.
-    pub(super) fn new_window(&mut self) {
+    pub(super) fn new_window(&mut self, address: Option<String>) {
         // The program inside an AppImage can't be started by itself.
-        let start = |mut c: std::process::Command| c.env("CYBERTUX_NEW_WINDOW", "1").spawn();
+        let start = |mut c: std::process::Command| c.args(address).env("CYBERTUX_NEW_WINDOW", "1").spawn();
         let started = crate::update::start_command().ok_or_else(|| std::io::Error::other("the program isn't there")).and_then(start);
         match started {
             // Wait for it in the background, so it doesn't stay behind as a zombie process.

@@ -29,9 +29,9 @@ impl CyberTuxApp {
         let file = one.clone().filter(|e| !e.is_dir);
         let one_file = if files.len() == 1 { Some(files[0].clone()) } else { None };
         // A menu item; true when it's clicked.
-        let item = |ui: &mut egui::Ui, on: bool, label: &str, keys: &str| {
+        let item = |ui: &mut egui::Ui, on: bool, label: &str, keys: &'static str| {
             let b = egui::Button::new(label);
-            ui.add_enabled(on, if keys.is_empty() { b } else { b.shortcut_text(keys) }).clicked()
+            ui.add_enabled(on, if keys.is_empty() { b } else { b.shortcut_text(self::keys(keys)) }).clicked()
         };
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -88,7 +88,7 @@ impl CyberTuxApp {
                     acts.push(if local { Action::LocalDelete(files.to_vec()) } else { Action::Delete(sel.to_vec()) });
                 }
                 ui.separator();
-                if item(ui, true, "Exit", "") {
+                if item(ui, true, if cfg!(target_os = "macos") { "Quit CyberTux" } else { "Exit" }, if cfg!(target_os = "macos") { "Ctrl+Q" } else { "" }) {
                     acts.push(Action::Quit);
                 }
             });
@@ -111,7 +111,7 @@ impl CyberTuxApp {
                     acts.push(if local { Action::LocalSelectAll } else { Action::SelectAll });
                 }
                 ui.separator();
-                let b = ui.add_enabled(browsing || self.view != View::Browser, egui::Button::new("Search…").shortcut_text("Ctrl+F"));
+                let b = ui.add_enabled(browsing || self.view != View::Browser, egui::Button::new("Search…").shortcut_text(keys("Ctrl+F")));
                 let tip = if browsing { "Type to filter this folder, press Enter to search its subfolders too" } else { "Type to find a bookmark" };
                 if b.on_hover_text(tip).clicked() {
                     acts.push(Action::FocusSearch);
@@ -124,7 +124,7 @@ impl CyberTuxApp {
             ui.menu_button("View", |ui| {
                 ui.set_min_width(230.0);
                 let mut hidden = self.settings.show_hidden;
-                if ui.add(egui::Checkbox::new(&mut hidden, "Show Hidden Files")).on_hover_text("Ctrl+H").changed() {
+                if ui.add(egui::Checkbox::new(&mut hidden, "Show Hidden Files")).on_hover_text(keys("Ctrl+H")).changed() {
                     acts.push(Action::ToggleHidden);
                     ui.close();
                 }
@@ -393,17 +393,17 @@ impl CyberTuxApp {
             acts.push(Action::Delete(sel.to_vec()));
         }
         ui.separator();
-        if ui.add_enabled(!sel.is_empty(), egui::Button::new("Cut").shortcut_text("Ctrl+X")).clicked() {
+        if ui.add_enabled(!sel.is_empty(), egui::Button::new("Cut").shortcut_text(keys("Ctrl+X"))).clicked() {
             acts.push(Action::Cut(sel.to_vec()));
         }
-        if ui.add_enabled(!sel.is_empty(), egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
+        if ui.add_enabled(!sel.is_empty(), egui::Button::new("Copy").shortcut_text(keys("Ctrl+C"))).clicked() {
             acts.push(Action::Copy(sel.to_vec()));
         }
         // Paste goes into the right-clicked folder, or the current folder. (Ctrl+V always
         // means the current folder.)
         let paste = match &folder {
             Some(e) => ui.button(self.paste_label(format!("Paste into “{}”", e.name))),
-            None => ui.add(egui::Button::new(self.paste_label("Paste".into())).shortcut_text("Ctrl+V")),
+            None => ui.add(egui::Button::new(self.paste_label("Paste".into())).shortcut_text(keys("Ctrl+V"))),
         };
         if paste.clicked() {
             acts.push(Action::Paste(folder.map(|e| e.path).unwrap_or_else(|| s.cwd.clone())));

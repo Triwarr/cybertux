@@ -161,7 +161,7 @@ fn read_folder(dir: &Path) -> Result<(Vec<LocalEntry>, Option<SystemTime>), Stri
     let list = std::fs::read_dir(dir).map_err(|e| format!("Cannot open {}: {e}", dir.display()))?;
     let mut out = Vec::new();
     for e in list.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+        let name = crate::files::name_of(&e.path());
         // Follows links, so linked folders can be opened.
         let Ok(md) = std::fs::metadata(e.path()).or_else(|_| e.metadata()) else { continue };
         #[cfg(windows)]
@@ -203,7 +203,9 @@ fn places() -> Vec<(String, PathBuf)> {
         v.push(("File System".to_string(), PathBuf::from("/")));
         // USB sticks and other mounted disks.
         let user = std::env::var("USER").unwrap_or_default();
-        for base in [format!("/run/media/{user}"), format!("/media/{user}"), "/mnt".to_string()] {
+        let linux = [format!("/run/media/{user}"), format!("/media/{user}"), "/mnt".to_string()];
+        let mac = ["/Volumes".to_string()];
+        for base in if cfg!(target_os = "macos") { &mac[..] } else { &linux } {
             for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
                 // Not asking the disk itself: one that doesn't answer would block the rest.
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -654,10 +656,10 @@ impl CyberTuxApp {
             if key(i, Key::F5) || pressed(i, CTRL, Key::R) {
                 acts.push(Action::LocalRefresh);
             }
-            if key(i, Key::Delete) && !sel.is_empty() {
+            if delete_key(i) && !sel.is_empty() {
                 acts.push(Action::LocalDelete(sel.clone()));
             }
-            if key(i, Key::Backspace) || pressed(i, CTRL, Key::ArrowUp) {
+            if up_key(i) || pressed(i, CTRL, Key::ArrowUp) {
                 acts.push(Action::LocalUp);
             }
             if let ([one], true) = (&sel[..], key(i, Key::F2)) {
@@ -779,10 +781,10 @@ impl CyberTuxApp {
             acts.push(Action::LocalDelete(sel.to_vec()));
         }
         ui.separator();
-        if !sel.is_empty() && ui.add(egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
+        if !sel.is_empty() && ui.add(egui::Button::new("Copy").shortcut_text(keys("Ctrl+C"))).clicked() {
             acts.push(Action::LocalCopy(sel.to_vec()));
         }
-        if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+V")).on_hover_text("Downloads what was copied on the server into this folder").clicked() {
+        if ui.add(egui::Button::new("Paste").shortcut_text(keys("Ctrl+V"))).on_hover_text("Downloads what was copied on the server into this folder").clicked() {
             acts.push(Action::LocalPaste);
         }
         if let [one] = sel {

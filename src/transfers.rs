@@ -115,7 +115,7 @@ impl Job {
     pub fn label(&self) -> String {
         match self {
             Job::Download { remote, .. } => file_name(remote),
-            Job::Upload { local, .. } => local.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            Job::Upload { local, .. } => files::name_of(local),
             Job::Copy(c) => match &c.items[..] {
                 [one] => one.name.clone(),
                 many => format!("{} items", many.len()),
@@ -834,9 +834,9 @@ async fn plan(remote: &SharedRemote, t: &Transfer, again: bool) -> Result<Work> 
             let f = look_through(remote, t, path).await?;
             w.problems = f.problems;
             w.remark = skipped_links(f.links);
-            // Different names on the server can come down to the same name on Windows.
+            // Different names on the server can be the same name on Windows and macOS.
             let mut taken: HashSet<PathBuf> = HashSet::new();
-            let same = |p: &Path| if cfg!(windows) { PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p.to_path_buf() };
+            let same = |p: &Path| PathBuf::from(files::name_key(&p.to_string_lossy()));
             for e in f.files {
                 let rel = sync::rel_to(path, &e.path);
                 let mut to = base.join(local_rel(&rel));
@@ -855,7 +855,7 @@ async fn plan(remote: &SharedRemote, t: &Transfer, again: bool) -> Result<Work> 
             }
         }
         Job::Upload { local, remote_dir, exact, numbered } => {
-            let name = local.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = files::name_of(local);
             let md = std::fs::metadata(local).with_context(|| format!("Cannot read {}", local.display()))?;
             if !md.is_dir() {
                 let to = exact.clone().unwrap_or_else(|| join_path(remote_dir, &name));
@@ -1351,7 +1351,17 @@ pub fn trash_local(path: &Path, only_if_empty_dir: bool) -> Result<()> {
     if !files::in_use(path) {
         return Ok(()); // already gone
     }
-    trash::delete(path).map_err(|e| anyhow!("Cannot move {} to the trash: {e}", path.display()))
+    #[cfg(target_os = "macos")]
+    let done = {
+        // The usual way asks Finder to do it, for which macOS wants the user's permission.
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut c = trash::TrashContext::new();
+        c.set_delete_method(DeleteMethod::NsFileManager);
+        c.delete(path)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let done = trash::delete(path);
+    done.map_err(|e| anyhow!("Cannot move {} to the trash: {e}", path.display()))
 }
 
 /// How a synchronized file ended up on both sides.
@@ -1420,4 +1430,21 @@ async fn remember(remote: &SharedRemote, t: &Transfer) {
         }
     });
     t.learned.lock().unwrap().extend(later);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_the_trash() {
+        let name = format!("cybertux trash test {}.txt", std::process::id());
+        let f = crate::store::dirs_home().join(&name);
+        std::fs::write(&f, "x").unwrap();
+        trash_local(&f, false).unwrap();
+        assert!(!f.exists());
+        // (Looking in the trash itself isn't always allowed.)
+        let _ = std::fs::remove_file(crate::store::dirs_home().join(".Trash").join(&name));
+        trash_local(&f, false).unwrap(); // already gone
+    }
 }

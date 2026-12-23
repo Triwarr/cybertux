@@ -559,6 +559,9 @@ pub struct CyberTuxApp {
     drop_at: Option<DropAt>,
     /// Events that have to wait for the next frame (see `raw_input_hook`).
     later: HashMap<ViewportId, Vec<egui::Event>>,
+    /// The button was pressed with the Control key held.
+    #[cfg(target_os = "macos")]
+    control_held: bool,
 
     /// The sorted and filtered file list, and what it was made from.
     shown: std::cell::RefCell<Option<(ListKey, Arc<Vec<RemoteEntry>>)>>,
@@ -670,6 +673,8 @@ impl CyberTuxApp {
             drop_targets: Vec::new(),
             drop_at: None,
             later: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            control_held: false,
             shown: Default::default(),
             selection: Default::default(),
             version: 0,
@@ -684,6 +689,8 @@ impl CyberTuxApp {
             updates: Updates::default(),
         };
         app.check_at_start();
+        #[cfg(target_os = "macos")]
+        crate::mac::started(&cc.egui_ctx);
         if app.settings.local_pane {
             app.local_go(app.local.dir.clone());
         }
@@ -1385,7 +1392,7 @@ impl CyberTuxApp {
         let mut used = HashSet::new();
         for e in entries {
             let name = local_name(&e.name);
-            let again = !used.insert(if cfg!(windows) { name.to_lowercase() } else { name });
+            let again = !used.insert(crate::files::name_key(&name));
             let mut job = Job::download(&e, &dir);
             if let Job::Download { numbered, .. } = &mut job {
                 *numbered = again;
@@ -2050,7 +2057,7 @@ impl CyberTuxApp {
                 self.settings.show_hidden = !self.settings.show_hidden;
                 self.save_settings();
             }
-            Action::NewBrowser => self.new_window(),
+            Action::NewBrowser => self.new_window(None),
             Action::Move(items, dest, from_clip) => {
                 let Some(s) = &self.session else { return };
                 let remote = s.remote.clone();
@@ -2173,6 +2180,34 @@ impl CyberTuxApp {
         ctx.request_repaint();
     }
 
+    /// From the menu at the top of the screen, the Dock, or a link in another program.
+    #[cfg(target_os = "macos")]
+    fn from_macos(&mut self, ctx: &egui::Context) {
+        use crate::mac::Wish;
+        for w in crate::mac::wishes() {
+            let act = match w {
+                Wish::Quit => {
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close); // asks first if transfers run
+                    continue;
+                }
+                Wish::About => Action::About,
+                Wish::Preferences => Action::Preferences,
+                Wish::Update => Action::Update,
+                Wish::NewWindow => Action::NewBrowser,
+                // In this window if nothing is going on in it.
+                Wish::Open(address) if self.session.is_some() || self.connecting.is_some() || !self.pending_actions.is_empty() || self.modal_open() => {
+                    self.new_window(Some(address));
+                    continue;
+                }
+                Wish::Open(address) => Action::QuickConnect(address),
+            };
+            self.pending_actions.push(act);
+            // These open in the main window.
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
     fn keyboard(&mut self, ctx: &egui::Context, acts: &mut Vec<Action>) {
         let paste = ctx.input(|i| self.keys.paste(i));
         if self.modal_open() {
@@ -2214,7 +2249,7 @@ impl CyberTuxApp {
             return;
         }
         ctx.input(|i| {
-            if pressed(i, CTRL, Key::H) {
+            if hidden_key(i) {
                 acts.push(Action::ToggleHidden);
             }
             if pressed(i, CTRL, Key::Y) && (self.session.is_some() || self.connecting.is_some()) {
@@ -2232,6 +2267,7 @@ impl CyberTuxApp {
             return;
         }
         self.move_in_list(ctx);
+        let mac = cfg!(target_os = "macos");
         let sel = self.selected_entries();
         // Esc closes windows and drags first; only then does it cancel a pending cut.
         let esc_busy = self.drag_items.is_some() || !self.windows_open().is_empty();
@@ -2252,13 +2288,13 @@ impl CyberTuxApp {
             if key(i, Key::F5) || pressed(i, CTRL, Key::R) {
                 acts.push(Action::Refresh);
             }
-            if key(i, Key::Backspace) || pressed(i, CTRL, Key::ArrowUp) {
+            if up_key(i) || pressed(i, CTRL, Key::ArrowUp) {
                 acts.push(Action::Up);
             }
-            if pressed(i, ALT, Key::ArrowLeft) {
+            if pressed(i, ALT, Key::ArrowLeft) || mac && pressed(i, CTRL, Key::OpenBracket) {
                 acts.push(Action::Back);
             }
-            if pressed(i, ALT, Key::ArrowRight) {
+            if pressed(i, ALT, Key::ArrowRight) || mac && pressed(i, CTRL, Key::CloseBracket) {
                 acts.push(Action::Forward);
             }
             if pressed(i, ALT, Key::ArrowUp) {
@@ -2279,7 +2315,7 @@ impl CyberTuxApp {
             if sel.is_empty() {
                 return;
             }
-            if key(i, Key::Delete) {
+            if delete_key(i) {
                 acts.push(Action::Delete(sel.to_vec()));
             }
             if pressed(i, ALT, Key::ArrowDown) {
@@ -2372,9 +2408,26 @@ impl CyberTuxApp {
     }
 }
 
+/// On a Mac, a click with the Control key held is a right click.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn control_click(events: &mut [egui::Event], held: &mut bool) {
+    for e in events {
+        let egui::Event::PointerButton { button: button @ egui::PointerButton::Primary, pressed, modifiers, .. } = e else { continue };
+        if *pressed {
+            *held = modifiers.ctrl && !modifiers.mac_cmd;
+        }
+        if *held {
+            *button = egui::PointerButton::Secondary;
+            *held = *pressed;
+        }
+    }
+}
+
 impl eframe::App for CyberTuxApp {
     /// Also called while the window is minimized or covered, when `ui` isn't.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        self.from_macos(ctx);
         self.handle_events();
         self.poll_edits(false);
         self.closing(ctx);
@@ -2391,6 +2444,8 @@ impl eframe::App for CyberTuxApp {
             waiting.append(&mut raw.events);
             raw.events = waiting;
         }
+        #[cfg(target_os = "macos")]
+        control_click(&mut raw.events, &mut self.control_held);
         let mut down: Vec<egui::PointerButton> = Vec::new();
         let split = raw.events.iter().position(|e| match e {
             egui::Event::PointerButton { button, pressed: true, .. } => {
@@ -2484,5 +2539,30 @@ impl eframe::App for CyberTuxApp {
 pub fn dbg_log(msg: &str) {
     if std::env::var_os("CYBERTUX_DEBUG").is_some() {
         eprintln!("[{}] {msg}", chrono::Local::now().format("%H:%M:%S%.3f"));
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_click_is_a_right_click() {
+        use egui::PointerButton::{Primary, Secondary};
+        let click = |pressed, ctrl, mac_cmd| egui::Event::PointerButton {
+            pos: egui::Pos2::ZERO,
+            button: Primary,
+            pressed,
+            modifiers: egui::Modifiers { ctrl, mac_cmd, command: mac_cmd, ..Default::default() },
+        };
+        let mut held = false;
+        let mut buttons = |mut e: Vec<egui::Event>| {
+            control_click(&mut e, &mut held);
+            e.iter().map(|e| if let egui::Event::PointerButton { button, .. } = e { *button } else { unreachable!() }).collect::<Vec<_>>()
+        };
+        assert_eq!(buttons(vec![click(true, false, false), click(false, true, false)]), [Primary, Primary]);
+        // The key can be let go before the button.
+        assert_eq!(buttons(vec![click(true, true, false)]), [Secondary]);
+        assert_eq!(buttons(vec![click(false, false, false), click(true, false, false)]), [Secondary, Primary]);
+        assert_eq!(buttons(vec![click(false, false, false), click(true, true, true)]), [Primary, Primary]);
     }
 }

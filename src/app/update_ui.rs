@@ -177,7 +177,12 @@ impl CyberTuxApp {
                     State::Ready(r, Done::Saved(p)) => {
                         ui.heading(format!("CyberTux {} is downloaded", r.version));
                         ui.label(format!("It's in {}", p.display()));
-                        small(ui, "This copy of CyberTux can't replace itself, because it was installed by your system or in a protected folder. Start the new one from there, or update it the way you installed it.".into());
+                        let how = if cfg!(target_os = "macos") {
+                            "This copy of CyberTux can't replace itself where it is. Open the download, and drag CyberTux to your Applications folder."
+                        } else {
+                            "This copy of CyberTux can't replace itself, because it was installed by your system or in a protected folder. Start the new one from there, or update it the way you installed it."
+                        };
+                        small(ui, how.into());
                         ui.add_space(6.0);
                         clicked = ui.horizontal(|ui| buttons(ui, "Show in Folder", None, &["Close"])).inner;
                     }

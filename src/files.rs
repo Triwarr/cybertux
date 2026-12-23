@@ -55,10 +55,35 @@ pub fn in_use(p: &Path) -> bool {
     !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
+/// The name of a file on this computer. Many Mac programs save an accent as a character of its
+/// own; on a server that would be another name than the same one typed anywhere else.
+pub fn name_of(p: &Path) -> String {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if cfg!(target_os = "macos") && !name.is_ascii() {
+        let usual = crate::sync::compose(&name);
+        if usual != name && in_use(&p.with_file_name(&usual)) {
+            return usual;
+        }
+    }
+    name
+}
+
+/// Two names (or paths) with the same key are the same file on this computer. Windows and
+/// macOS don't tell a.txt and A.txt apart, and macOS also not the two ways to store an accent.
+pub fn name_key(name: &str) -> String {
+    if cfg!(target_os = "macos") {
+        crate::sync::fold(name)
+    } else if cfg!(windows) {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
 /// Rename, but only if the new name isn't in use: otherwise nothing happens and the answer
 /// is false.
 pub fn rename_new(from: &Path, to: &Path) -> Result<bool> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use rustix::fs::{renameat_with, RenameFlags, CWD};
         use rustix::io::Errno;
@@ -66,7 +91,7 @@ pub fn rename_new(from: &Path, to: &Path) -> Result<bool> {
             Ok(()) => return Ok(true),
             Err(Errno::EXIST) => return Ok(false),
             // Not every file system can do this in one step.
-            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
+            Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP].contains(&e) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -137,6 +162,21 @@ mod tests {
         let long = "日本語".repeat(30);
         assert!(temp_name(&long).len() < 130 && aside_name(&long).len() < 130);
         assert_ne!(temp_name("a"), temp_name("a"));
+    }
+
+    #[test]
+    fn names_that_are_the_same_file() {
+        let same = |a: &str, b: &str| name_key(a) == name_key(b);
+        assert_eq!(same("A.txt", "a.txt"), cfg!(any(windows, target_os = "macos")));
+        assert_eq!(same("Caf\u{e9}", "Cafe\u{301}"), cfg!(target_os = "macos"));
+        assert!(!same("a.txt", "b.txt"));
+        // What a Mac program calls Cafe\u{301} gets the usual name on the server.
+        let d = std::env::temp_dir().join(format!("cybertux-accents-{}", random()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("Cafe\u{301}.txt"), "x").unwrap();
+        let there = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(name_of(&there), if cfg!(target_os = "macos") { "Caf\u{e9}.txt" } else { "Cafe\u{301}.txt" });
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

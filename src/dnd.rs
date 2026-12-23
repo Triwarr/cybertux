@@ -2,9 +2,10 @@
 //!
 //! winit 0.30 reports which files are dragged over / dropped on the window, but
 //! not *where*. The operating system still knows the pointer position, so we ask
-//! it directly: XQueryPointer on X11 (incl. XWayland), GetCursorPos on Windows.
+//! it directly: XQueryPointer on X11 (incl. XWayland), GetCursorPos on Windows, and the
+//! window itself on macOS.
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// Pointer position relative to the main window, in physical pixels.
@@ -36,7 +37,21 @@ pub fn pointer_pos(frame: &eframe::Frame) -> Option<(f32, f32)> {
     Some((p.x as f32, p.y as f32))
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+pub fn pointer_pos(frame: &eframe::Frame) -> Option<(f32, f32)> {
+    let RawWindowHandle::AppKit(h) = frame.window_handle().ok()?.as_raw() else { return None };
+    objc2::MainThreadMarker::new()?;
+    // SAFETY: the handle has a valid view as long as the frame is there, and this is the main thread.
+    let view: &objc2_app_kit::NSView = unsafe { h.ns_view.cast().as_ref() };
+    let window = view.window()?;
+    // Also right during a drag, when the window doesn't get events about the pointer.
+    let p = view.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+    let y = if view.isFlipped() { p.y } else { view.bounds().size.height - p.y };
+    let scale = window.backingScaleFactor();
+    Some(((p.x * scale) as f32, (y * scale) as f32))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn pointer_pos(_frame: &eframe::Frame) -> Option<(f32, f32)> {
     None
 }

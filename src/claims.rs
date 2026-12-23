@@ -33,9 +33,8 @@ fn with<T>(f: impl FnOnce(&mut Names) -> T) -> T {
     f(NAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
-/// Windows doesn't tell a.txt and A.txt apart.
 fn key(place: &str) -> String {
-    if cfg!(windows) && !place.contains('|') { place.to_lowercase() } else { place.to_string() }
+    if place.contains('|') { place.to_string() } else { crate::files::name_key(place) }
 }
 
 /// A transfer starts.

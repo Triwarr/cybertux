@@ -1,4 +1,4 @@
-"""Local FTP, WebDAV and S3 servers for the CI self-test (works on Linux and Windows).
+"""Local FTP, WebDAV and S3 servers for the CI self-test (works on Linux, Windows and macOS).
 Usage: python test_servers.py <work-folder>   (runs until killed)"""
 import os, sys, threading
 
