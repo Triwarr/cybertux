@@ -5,6 +5,7 @@ release_server.py <port> <version> <folder>: offers the files in the folder as t
 import hashlib
 import http.server
 import os
+import socketserver
 import sys
 
 port, version, folder = int(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -41,4 +42,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return f.read()
 
 
-http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # Without looking up this computer's name, which macOS asks the user about.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", port
+
+
+Server(("127.0.0.1", port), Handler).serve_forever()

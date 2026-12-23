@@ -226,7 +226,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15]
+        os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -282,7 +282,7 @@ jobs:
           cp dist/CyberTux-macOS.{zip,dmg} "$RUNNER_TEMP/hub"
           python3 packaging/ci/release_server.py 21800 99.0.0 "$RUNNER_TEMP/hub" >/dev/null 2>&1 &
           server=$!
-          sleep 2
+          curl -sf --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:21800/tag/v99.0.0 >/dev/null
           export CYBERTUX_UPDATE_SERVER=http://127.0.0.1:21800
           # The whole app is replaced.
           ditto dist/CyberTux.app "$RUNNER_TEMP/old/CyberTux.app"
