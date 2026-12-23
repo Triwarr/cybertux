@@ -1420,7 +1420,10 @@ mod tests {
         assert_eq!(acts(&LocalScan { items: saved, blocked: vec![], disk: 1 }, false), ["Upload a.txt"]);
         // A file that became a folder, and one whose name is written differently now.
         let now = local(vec![ld("a.txt"), l("a.txt/in.txt", 1, 1), l("B.txt", 1, 1), ld("d"), l("d/c.txt", 1, 1)]);
-        if !cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
+            // Here it's the same file, so the old name goes first.
+            assert_eq!(acts(&now, true), ["DeleteRemote a.txt", "MkdirRemote a.txt", "Upload a.txt/in.txt", "DeleteRemote b.txt", "Upload B.txt"]);
+        } else {
             assert_eq!(acts(&now, true), ["Upload B.txt", "DeleteRemote a.txt", "MkdirRemote a.txt", "Upload a.txt/in.txt", "DeleteRemote b.txt"]);
         }
     }

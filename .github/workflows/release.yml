@@ -223,7 +223,11 @@ jobs:
 
   macos:
     name: macOS (app for Apple and Intel processors)
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -235,10 +239,12 @@ jobs:
       - name: Test
         run: cargo test --release --locked --target aarch64-apple-darwin
       - name: Build
+        if: success() || failure()
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
       - name: Package the app
+        if: success() || failure()
         run: |
           packaging/macos/build-app.sh target/{aarch64,x86_64}-apple-darwin/release/cybertux
           dist/CyberTux.app/Contents/MacOS/cybertux --version
@@ -246,6 +252,7 @@ jobs:
           softwareupdate --install-rosetta --agree-to-license >/dev/null 2>&1 || true
           arch -x86_64 dist/CyberTux.app/Contents/MacOS/cybertux --version
       - name: Self-test against local SFTP, FTP, WebDAV and S3 servers
+        if: success() || failure()
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -q pyftpdlib wsgidav cheroot "moto[server]"
@@ -268,6 +275,7 @@ jobs:
           $B --selftest "s3://cbtest" SK user=AK endpoint=http://127.0.0.1:5000 region=us-east-1
       # A stand-in for GitHub offers these same files as version 99.0.0.
       - name: Test updating
+        if: success() || failure()
         run: |
           mkdir -p "$RUNNER_TEMP/hub" "$RUNNER_TEMP/old" "$RUNNER_TEMP/fixed"
           cp dist/CyberTux-macOS.{zip,dmg} "$RUNNER_TEMP/hub"
@@ -291,11 +299,12 @@ jobs:
           chmod 755 "$RUNNER_TEMP/fixed"
           kill $server
       - name: Test the window
+        if: success() || failure()
         run: packaging/ci/mac_window.sh dist/CyberTux-macOS.dmg
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: macos-window
+          name: macos-window-${{ matrix.os }}
           path: mac-*.png
           if-no-files-found: ignore
       - name: Pictures in the log
@@ -307,7 +316,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: macos
+          name: macos-${{ matrix.os }}
           path: |
             dist/CyberTux-macOS.dmg
             dist/CyberTux-macOS.zip
