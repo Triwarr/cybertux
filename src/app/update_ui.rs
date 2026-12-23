@@ -72,6 +72,11 @@ impl CyberTuxApp {
         }
     }
 
+    /// The version that can be downloaded.
+    pub(super) fn newer_version(&self) -> Option<String> {
+        self.updates.waiting().map(|r| r.version.clone())
+    }
+
     pub(super) fn update_menu_text(&self) -> String {
         match self.updates.waiting() {
             Some(r) => format!("Download CyberTux {}…", r.version),
@@ -117,6 +122,7 @@ impl CyberTuxApp {
         let press = self.press(Dlg::Update);
         let mut open = true;
         let mut clicked = None;
+        let mut log = false;
         let current = env!("CARGO_PKG_VERSION");
         let small = |ui: &mut egui::Ui, t: String| ui.label(RichText::new(t).small().color(muted()));
         egui::Window::new("Software Update")
@@ -129,7 +135,10 @@ impl CyberTuxApp {
             .default_width(420.0)
             .show(ctx, |ui| {
                 ui.set_width(420.0);
-                let whats_new = |ui: &mut egui::Ui, r: &Release| ui.hyperlink_to("What's new", r.page());
+                let mut whats_new = |ui: &mut egui::Ui| {
+                    ui.add_space(4.0);
+                    log |= ui.button("  What's New  ").on_hover_text("Shows what changed in each version").clicked();
+                };
                 match &self.updates.state {
                     State::Unknown | State::Checking { .. } => {
                         ui.horizontal(|ui| {
@@ -142,13 +151,14 @@ impl CyberTuxApp {
                     State::Latest => {
                         ui.heading("You have the latest version");
                         ui.label(format!("CyberTux {current} is the newest version there is."));
+                        whats_new(ui);
                         ui.add_space(6.0);
                         clicked = ui.horizontal(|ui| buttons(ui, "OK", None, &[])).inner;
                     }
                     State::Found(r) => {
                         ui.heading(format!("CyberTux {} is available", r.version));
                         ui.label(format!("You have version {current}. Do you want to download the new one?"));
-                        whats_new(ui, r);
+                        whats_new(ui);
                         ui.add_space(6.0);
                         clicked = ui.horizontal(|ui| buttons(ui, "Update Now", Some(accent_fill()), &["Later", "Skip This Version"])).inner;
                     }
@@ -157,6 +167,7 @@ impl CyberTuxApp {
                         ui.heading(format!("Downloading CyberTux {}", r.version));
                         ui.add(egui::ProgressBar::new(if total > 0 { done as f32 / total as f32 } else { 0.0 }));
                         small(ui, format!("{} of {}", fmt_size(done), if total > 0 { fmt_size(total) } else { "…".into() }));
+                        whats_new(ui);
                         ui.add_space(6.0);
                         clicked = ui.horizontal(|ui| buttons(ui, "Cancel", None, &[])).inner;
                         ctx.request_repaint_after(Duration::from_millis(200));
@@ -164,6 +175,7 @@ impl CyberTuxApp {
                     State::Ready(r, Done::Installed) => {
                         ui.heading(format!("CyberTux {} is installed", r.version));
                         ui.label("It's used from the next time you start CyberTux.");
+                        whats_new(ui);
                         ui.add_space(6.0);
                         clicked = ui.horizontal(|ui| buttons(ui, "Restart Now", Some(accent_fill()), &["Later"])).inner;
                     }
@@ -171,13 +183,20 @@ impl CyberTuxApp {
                         ui.heading(format!("CyberTux {} is ready to install", r.version));
                         ui.label("CyberTux closes for a moment, and starts again when it's done.");
                         small(ui, "If you have more CyberTux windows open, close those first.".into());
+                        whats_new(ui);
                         ui.add_space(6.0);
                         clicked = ui.horizontal(|ui| buttons(ui, "Install and Restart", Some(accent_fill()), &["Later"])).inner;
                     }
                     State::Ready(r, Done::Saved(p)) => {
                         ui.heading(format!("CyberTux {} is downloaded", r.version));
                         ui.label(format!("It's in {}", p.display()));
-                        small(ui, "This copy of CyberTux can't replace itself, because it was installed by your system or in a protected folder. Start the new one from there, or update it the way you installed it.".into());
+                        let how = if cfg!(target_os = "macos") {
+                            "This copy of CyberTux can't replace itself where it is. Open the download, and drag CyberTux to your Applications folder."
+                        } else {
+                            "This copy of CyberTux can't replace itself, because it was installed by your system or in a protected folder. Start the new one from there, or update it the way you installed it."
+                        };
+                        small(ui, how.into());
+                        whats_new(ui);
                         ui.add_space(6.0);
                         clicked = ui.horizontal(|ui| buttons(ui, "Show in Folder", None, &["Close"])).inner;
                     }
@@ -193,6 +212,9 @@ impl CyberTuxApp {
                     }
                 }
             });
+        if log {
+            self.show_changelog(self.newer_version());
+        }
         // Enter is left out on purpose: this can appear while someone is typing.
         if clicked.is_none() && open && !press.esc {
             return;

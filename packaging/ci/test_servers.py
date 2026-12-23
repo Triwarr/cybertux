@@ -1,6 +1,10 @@
-"""Local FTP, WebDAV and S3 servers for the CI self-test (works on Linux and Windows).
+"""Local FTP, WebDAV and S3 servers for the CI self-test (works on Linux, Windows and macOS).
 Usage: python test_servers.py <work-folder>   (runs until killed)"""
-import os, sys, threading
+import os, socket, sys, threading
+
+# Looking up this computer's name makes macOS ask whether that's allowed, in front of the window
+# that's being tested.
+socket.getfqdn = lambda name="": name or "localhost"
 
 work = os.path.abspath(sys.argv[1])
 ftp_root = os.path.join(work, "ftp"); dav_root = os.path.join(work, "dav")

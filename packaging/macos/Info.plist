@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>CyberTux</string>
+	<key>CFBundleDisplayName</key><string>CyberTux</string>
+	<key>CFBundleIdentifier</key><string>io.cybertux.CyberTux</string>
+	<key>CFBundleExecutable</key><string>cybertux</string>
+	<key>CFBundleIconFile</key><string>CyberTux</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
+	<key>CFBundleVersion</key><string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key><string>11.0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+	<key>NSHumanReadableCopyright</key><string>© 2026 Triwar Design. GNU GPL v3 or later.</string>
+	<!-- macOS shows these when it asks whether CyberTux may look somewhere. -->
+	<key>NSLocalNetworkUsageDescription</key><string>To connect to servers in your own network.</string>
+	<key>NSDesktopFolderUsageDescription</key><string>To transfer files from and to your Desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>To transfer files from and to your Documents folder.</string>
+	<key>NSDownloadsFolderUsageDescription</key><string>To save the files you download.</string>
+	<key>NSRemovableVolumesUsageDescription</key><string>To transfer files from and to this disk.</string>
+	<key>NSNetworkVolumesUsageDescription</key><string>To transfer files from and to this network disk.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key><string>File transfer address</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>CFBundleURLSchemes</key>
+			<array><string>sftp</string><string>ftp</string><string>ftps</string></array>
+		</dict>
+	</array>
+	<!-- The program isn't limited to HTTPS: the user decides what to connect to. -->
+	<key>NSAppTransportSecurity</key>
+	<dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+</dict>
+</plist>

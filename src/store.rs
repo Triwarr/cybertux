@@ -8,6 +8,9 @@ use uuid::Uuid;
 
 const KEYRING_SERVICE: &str = "cybertux";
 
+/// Where passwords are kept, as it's called on this computer.
+pub const KEYRING: &str = if cfg!(target_os = "macos") { "the Keychain" } else { "the system keyring" };
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub download_dir: PathBuf,
@@ -160,7 +163,7 @@ pub fn dirs_home() -> PathBuf {
 
 /// Portable mode: a file named `portable.txt` next to the program keeps all
 /// settings, bookmarks and history in a `data` folder beside it (for USB sticks).
-/// Passwords stay in the system keyring / Windows Credential Manager.
+/// Passwords stay in the system keyring, Windows Credential Manager or the macOS Keychain.
 pub fn portable_dir() -> Option<PathBuf> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
@@ -303,7 +306,7 @@ pub fn get_secret(id: Uuid) -> Option<String> {
 pub fn set_secret(id: Uuid, secret: &str) -> Result<(), String> {
     entry(id)
         .and_then(|e| e.set_password(secret))
-        .map_err(|e| format!("Could not save to the system keyring: {e}"))
+        .map_err(|e| format!("Could not save to {KEYRING}: {e}"))
 }
 
 pub fn delete_secret(id: Uuid) {
@@ -328,4 +331,20 @@ pub fn read_history() -> Option<Vec<Bookmark>> {
 
 pub fn save_history(list: &[Bookmark]) -> Result<()> {
     write_atomic(history_path(), &serde_json::to_string_pretty(list)?)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords_in_the_keychain() {
+        let id = Uuid::new_v4();
+        assert_eq!(get_secret(id), None);
+        set_secret(id, "pässword 1").unwrap();
+        set_secret(id, "pässword 2").unwrap();
+        assert_eq!(get_secret(id).as_deref(), Some("pässword 2"));
+        delete_secret(id);
+        assert_eq!(get_secret(id), None);
+    }
 }

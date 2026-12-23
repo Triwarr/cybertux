@@ -144,10 +144,12 @@ fn shown_name(p: &Path) -> String {
 }
 
 /// Programs that would be started instead of shown.
-const PROGRAMS: [&str; 31] = [
+const PROGRAMS: [&str; 44] = [
     "exe", "com", "scr", "msi", "msp", "msix", "appx", "cpl", "pif", "dll", "sys", "jar", "appimage", "run", "bin", "apk", "deb", "rpm", "class", "lnk", "url", "desktop",
     "application", "gadget", "msc", "hta", "chm", "hlp", "xll",
     "ocx", "mst",
+    // For macOS.
+    "app", "command", "tool", "terminal", "pkg", "mpkg", "dmg", "workflow", "action", "fileloc", "inetloc", "webloc", "mobileconfig",
 ];
 
 /// Text files that Windows can run.
@@ -268,7 +270,42 @@ mod system {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod system {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    /// `open` hands the file to the program for it, and says what's wrong if there is none.
+    fn open(p: &Path, how: &[&str]) -> Result<(), String> {
+        if std::fs::symlink_metadata(p).is_err() {
+            return Err(format!("“{}” doesn't exist anymore.", shown_name(p)));
+        }
+        let out = Command::new("/usr/bin/open").args(how).arg(p).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        dbg_log(&format!("open: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        Err(format!("Could not open “{}”: there may be no program for this kind of file.", shown_name(p)))
+    }
+
+    pub fn open_path(p: &Path) -> Result<(), String> {
+        open(p, &[])
+    }
+
+    pub fn open_text(p: &Path) -> Result<(), String> {
+        open(p, &["-t"])
+    }
+
+    pub fn edit_document(p: &Path) -> Result<(), String> {
+        // Terminal runs these.
+        if std::os::unix::fs::PermissionsExt::mode(&p.metadata().map_err(|e| e.to_string())?.permissions()) & 0o111 != 0 {
+            return Err(format!("“{}” is a program, which can't be edited.", shown_name(p)));
+        }
+        open_path(p)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod system {
     use super::*;
     use std::process::{Command, Stdio};
@@ -336,7 +373,7 @@ use system::{edit_document, open_path, open_text};
 
 /// The command in the `Exec=` line of a .desktop file, for this file. None if it needs a
 /// terminal.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn desktop_command(entry: &str, file: &str) -> Option<Vec<String>> {
     let main = entry.split("\n[").next()?;
     let get = |k: &str| main.lines().find_map(|l| l.strip_prefix(k)?.trim_start().strip_prefix('=').map(|v| v.trim().to_string()));

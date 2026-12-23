@@ -1,0 +1,89 @@
+# Changelog
+
+## 0.7.0 (23 December 2026)
+
+**CyberTux for Mac.** Everything that works on Linux and Windows works there too, and it feels at
+home:
+- One app for Macs with an Apple and with an Intel processor.
+- Mac shortcuts (⌘N, ⌘⌫, ⌘[, ⇧⌘., ⌘Q…), and Control-click is a right click.
+- Passwords are kept in your Keychain, deleted files go to the Trash, and files can be dragged
+  and pasted from Finder.
+- It can open `sftp://`, `ftp://` and `ftps://` links from other programs.
+- Names with accents from Finder get their usual spelling on the server, and `.DS_Store` files stay
+  on your Mac.
+- The Mac stays awake while files are being transferred, also when CyberTux is in the background.
+- It updates itself, like the others.
+
+**On every system**
+- **What's New** on the update screen shows what changed, right inside CyberTux. You'll also find
+  it under Help.
+
+## 0.6.1 (22 December 2026)
+
+- CyberTux tells you when there's a newer version, and can download and install it for you. It
+  checks when it starts (you can turn that off in Preferences → Update) and never downloads
+  anything without asking.
+- **Help → Download Latest Version…** does it whenever you like, and so does `cybertux --update`.
+
+## 0.6.0 (22 December 2026)
+
+**Synchronize folders** (File → Synchronize…)
+- Upload, Download or Mirror, with a list of every change before anything happens. Untick what
+  you don't want, or turn a change around.
+- "Then keep the server up to date" uploads every file you save, for as long as CyberTux is open.
+
+**Two panes** (View → Show Local Files)
+- Your own files next to the server's, with drag & drop both ways. Off by default.
+
+**Transfers**
+- They really continue now: after Stop, a lost connection or a restart, a file goes on where it
+  stopped. (Uploads over WebDAV and to cloud storage start that file over.)
+- A lost connection is retried by itself, and the server reconnects while you browse.
+- Uploads get a temporary name until they're complete, so there's never half a file on the server
+  and the old version stays until the new one is there.
+- Files keep their modification date where the server allows it.
+- Speed limits, and one file that can't be transferred no longer stops the rest of the folder.
+
+**Files**
+- Copy, Paste and Duplicate on the server, without downloading where the server can do it.
+- Search in all subfolders, and calculate the size of a folder.
+- Links to files in cloud storage that work for an hour, a day or a week.
+- New File, Download As, and several windows (File → New Browser).
+
+**Easier to use**
+- Menus, names and shortcuts now match Cyberduck's. Move through the list with the arrow keys,
+  or type a name to jump to it.
+- Column widths can be dragged and are remembered.
+
+**Fixed**
+- Copying and pasting between CyberTux and other programs didn't work at all, so you couldn't
+  paste a password or use "Copy URL". It does now.
+- File names in Chinese, Japanese, Korean, Arabic, Hebrew, Thai and more are shown properly.
+- Files you were editing weren't uploaded while CyberTux was in the background. Closing it now
+  warns about changes that aren't on the server yet.
+- On Windows, editing a script could run it instead of opening it in an editor.
+- FTPS servers that insist on reusing the TLS session (such as ProFTPD) refused transfers after
+  the first connection.
+- Stopping an upload to cloud storage left invisible pieces behind, which cost storage.
+- Host keys are judged the same way as `ssh` does.
+- Error messages are much clearer.
+- With "Keep both", files with the same name that were transferred at the same moment could
+  overwrite each other.
+
+## 0.5.0 (21 December 2026)
+
+- **Windows version**, as an installer and as a portable zip. Passwords are kept in Windows
+  Credential Manager. SSH agent login works with the Windows OpenSSH agent and with Pageant.
+  Drag files in from Explorer.
+- **Portable Linux AppImage** that runs on most distributions without installing.
+- **Dark mode**: View → Appearance → Same as system / Light / Dark.
+- **Portable mode**: a `portable.txt` file next to the program keeps settings in a `data` folder beside it.
+- Downloads now always get a safe local file name: names Windows can't store (`:`, `?`, `*`, …)
+  are adjusted, and a server can never make a download land outside the chosen folder.
+- `--version` command-line option.
+- Now licensed under the GNU GPL v3 or later.
+
+## 0.4.2 (21 December 2026)
+
+- The first version: a file transfer client for Linux with SFTP, FTP, FTPS, WebDAV, S3, Azure,
+  Google Cloud Storage and Backblaze B2.

@@ -110,6 +110,48 @@ pub(super) fn key(i: &egui::InputState, key: Key) -> bool {
     pressed(i, egui::Modifiers::NONE, key)
 }
 
+/// How a key combination is called on this computer: on a Mac "Ctrl+Shift+N" is ⇧⌘N.
+pub(super) fn keys(k: &'static str) -> std::borrow::Cow<'static, str> {
+    if cfg!(target_os = "macos") { mac_keys(k).into() } else { k.into() }
+}
+
+fn mac_keys(k: &str) -> String {
+    // Some are other keys on a Mac.
+    let k = match k {
+        "Ctrl+H" => "Ctrl+Shift+.",
+        "Alt+Enter" => "Ctrl+I",
+        "Alt+Left" => "Ctrl+[",
+        "Alt+Right" => "Ctrl+]",
+        "Del" => "Ctrl+Del",
+        k => k,
+    };
+    let mut parts: Vec<&str> = k.split('+').collect();
+    let last = match parts.pop().unwrap_or_default() {
+        "Up" => "↑",
+        "Down" => "↓",
+        "Del" => "⌫",
+        k => k,
+    };
+    let has = |m, sign| if parts.contains(&m) { sign } else { "" };
+    format!("{}{}{}{last}", has("Alt", "⌥"), has("Shift", "⇧"), has("Ctrl", "⌘"))
+}
+
+/// Delete the selection. A Mac's keyboard has only the key that others call Backspace, and
+/// there it needs ⌘ (as in Finder).
+pub(super) fn delete_key(i: &egui::InputState) -> bool {
+    key(i, Key::Delete) || cfg!(target_os = "macos") && pressed(i, CTRL, Key::Backspace)
+}
+
+/// To the enclosing folder.
+pub(super) fn up_key(i: &egui::InputState) -> bool {
+    !cfg!(target_os = "macos") && key(i, Key::Backspace)
+}
+
+/// Show or hide hidden files: as in Finder on a Mac, where ⌘H hides the program.
+pub(super) fn hidden_key(i: &egui::InputState) -> bool {
+    pressed(i, CTRL, Key::H) || cfg!(target_os = "macos") && pressed(i, CTRL_SHIFT, Key::Period)
+}
+
 /// Column widths that fill exactly `avail`: the first column (the filename) gets what the
 /// others leave, and the others shrink when there isn't enough room.
 pub(super) fn fit_columns(ui: &egui::Ui, avail: f32, others: &[f32]) -> Vec<f32> {
@@ -302,5 +344,16 @@ pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
                 bi.next();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_of_a_mac() {
+        let k = ["Ctrl+N", "Ctrl+Shift+N", "Alt+Down", "Ctrl+Up", "Alt+Enter", "Alt+Left", "Del", "F2", "Ctrl+H", "Ctrl+,"].map(mac_keys);
+        assert_eq!(k, ["⌘N", "⇧⌘N", "⌥↓", "⌘↑", "⌘I", "⌘[", "⌘⌫", "F2", "⇧⌘.", "⌘,"]);
     }
 }

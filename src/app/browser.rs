@@ -382,7 +382,7 @@ impl CyberTuxApp {
         let paste = self.paste_label("Paste".into());
         let cwd_now = sess.cwd.clone();
         rest.context_menu(|ui| {
-            if ui.add(egui::Button::new(paste).shortcut_text("Ctrl+V")).clicked() {
+            if ui.add(egui::Button::new(paste).shortcut_text(keys("Ctrl+V"))).clicked() {
                 acts.push(Action::Paste(cwd_now.clone()));
             }
             ui.separator();
@@ -512,7 +512,7 @@ impl CyberTuxApp {
         let text = match &target {
             Some(t) if via_up => format!("{verb} {what} up to “{}”", folder_name(t)),
             Some(t) => format!("{verb} {what} into “{}”", folder_name(t)),
-            None => format!("Drag {what} onto a folder (Ctrl to copy, Esc to cancel)"),
+            None => format!("Drag {what} onto a folder ({} to copy, Esc to cancel)", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }),
         };
         drag_label(&ctx, pos, text, target.is_some());
 

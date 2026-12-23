@@ -5,14 +5,14 @@
 <h1 align="center">CyberTux</h1>
 
 <p align="center">
-  <b>A fast, native file transfer client for Linux and Windows.</b><br>
+  <b>A fast, native file transfer client for Linux, Windows and macOS.</b><br>
   SFTP · FTP · FTPS · WebDAV · Amazon S3 · Azure · Google Cloud Storage · Backblaze B2
 </p>
 
 <p align="center">
   <a href="https://github.com/Triwarr/cybertux/releases/latest"><img src="https://img.shields.io/github/v/release/Triwarr/cybertux?label=download&color=0067c0" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="GPL-3.0 license"></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey" alt="Linux and Windows">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="Linux, Windows and macOS">
   <img src="https://img.shields.io/badge/made%20with-Rust-orange" alt="Made with Rust">
 </p>
 
@@ -49,18 +49,35 @@ It can also keep folders in sync, and show your own files next to the server's i
 | 🐧 Arch / CachyOS | `makepkg -si` in this repository | Builds and installs a package with a menu entry. |
 | 🪟 **Windows** installer | [**CyberTux-Setup.exe**](https://github.com/Triwarr/cybertux/releases/latest/download/CyberTux-Setup.exe) | Installs CyberTux with a Start-menu entry and an uninstaller. |
 | 🪟 Windows portable | [CyberTux-Windows-Portable.zip](https://github.com/Triwarr/cybertux/releases/latest/download/CyberTux-Windows-Portable.zip) | Unzip anywhere (even a USB stick) and run `CyberTux.exe`. Settings stay in the folder. |
+| 🍎 **macOS** 11 or newer | [**CyberTux-macOS.dmg**](https://github.com/Triwarr/cybertux/releases/latest/download/CyberTux-macOS.dmg) | Open it and drag CyberTux to Applications. For Macs with an Apple or an Intel processor. See the note below for the first start. |
 
 **Updating:** CyberTux looks for a newer version when it starts, and asks before it downloads
 anything. You can also do it yourself: **Help → Download Latest Version…**, or `cybertux --update`
 in a terminal. Your bookmarks and settings stay as they are. The check only asks GitHub which
 version is the latest; you can turn it off in Preferences → Update. (Installed by a package manager?
-Then the new version is saved in your downloads folder instead.)
+Then the new version is saved in your downloads folder instead. On a Mac, the command is
+`/Applications/CyberTux.app/Contents/MacOS/cybertux --update`.)
+
+**What's New** on the update screen (also in the Help menu) shows what changed in each version. It's
+the same list as in [CHANGELOG.md](CHANGELOG.md).
 
 All downloads are on the [Releases page](https://github.com/Triwarr/cybertux/releases). Every
 release is built automatically by GitHub from the source code in this repository.
 
 > **Windows:** the first time you run it, Windows SmartScreen may say "Windows protected your
 > PC", because the program isn't signed with a paid certificate. Click **More info → Run anyway**.
+
+> **macOS:** CyberTux isn't signed with a paid Apple certificate either, so the first time your Mac
+> refuses to open it. Go to **System Settings → Privacy & Security**, scroll down and click
+> **Open Anyway**. Or install it from Terminal, then there's nothing to allow:
+>
+> ```sh
+> curl -L https://github.com/Triwarr/cybertux/releases/latest/download/CyberTux-macOS.zip -o /tmp/CyberTux.zip
+> ditto -x -k /tmp/CyberTux.zip /Applications
+> ```
+>
+> After an update, macOS can ask once more whether CyberTux may use the passwords it saved in your
+> Keychain. Choose **Always Allow**.
 
 ## Getting started
 
@@ -98,8 +115,8 @@ release is built automatically by GitHub from the source code in this repository
 
 **Working with files**
 - **Two panes** if you like: your computer on the left, the server on the right. Off by default.
-- **Drag & drop** from Explorer, Nemo, Dolphin or Nautilus, between the two panes, and between
-  folders on the server (hold Ctrl to copy instead of move).
+- **Drag & drop** from Explorer, Finder, Nemo, Dolphin or Nautilus, between the two panes, and between
+  folders on the server (hold Ctrl, or ⌘ on a Mac, to copy instead of move).
 - **Cut, Copy and Paste**, also to and from your file manager, and **Duplicate**. Moving and
   copying never overwrite anything.
 - **Edit in place**: open a remote file in your own editor and it's uploaded every time you save.
@@ -110,7 +127,7 @@ release is built automatically by GitHub from the source code in this repository
 **And also**
 - Several windows, for several servers at once.
 - Bookmarks and history, with passwords kept safe in the system keyring (KWallet / GNOME
-  Keyring on Linux, Credential Manager on Windows), never in plain text.
+  Keyring on Linux, Credential Manager on Windows, Keychain on macOS), never in plain text.
 - Light and dark mode, following your system or set by hand (View → Appearance).
 
 ## Coming from Cyberduck?
@@ -173,16 +190,27 @@ New Folder at the top level creates a bucket.
 | Ctrl+Y | Disconnect |
 | Esc | Cancel a cut or drag, leave the search results |
 
+On a Mac, use ⌘ instead of Ctrl and ⌥ instead of Alt. These are different there:
+
+| Key | Action |
+|---|---|
+| ⌘⌫ | Delete |
+| ⌘↑ | Up one folder (⌫ alone does nothing) |
+| ⌘[ / ⌘] | Back / forward |
+| ⌘I | Info / permissions |
+| ⇧⌘. | Show hidden files |
+| ⌘W / ⌘M / ⌘H / ⌘Q | Close / minimize / hide / quit |
+
 </details>
 
 <details>
 <summary><b>Where settings are stored</b></summary>
 
-| | Linux | Windows |
-|---|---|---|
-| Bookmarks, history, settings, accepted SSH host keys | `~/.config/cybertux/` | `%APPDATA%\cybertux\cybertux\config\` |
-| Passwords | system keyring (service `cybertux`) | Windows Credential Manager (`cybertux`) |
-| Files opened with Edit | `~/.cache/cybertux/edit/` | `%LOCALAPPDATA%\cybertux\cybertux\cache\edit\` |
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Bookmarks, history, settings, accepted SSH host keys | `~/.config/cybertux/` | `%APPDATA%\cybertux\cybertux\config\` | `~/Library/Application Support/io.cybertux.cybertux/` |
+| Passwords | system keyring (service `cybertux`) | Windows Credential Manager (`cybertux`) | Keychain (`cybertux`) |
+| Files opened with Edit | `~/.cache/cybertux/edit/` | `%LOCALAPPDATA%\cybertux\cybertux\cache\edit\` | `~/Library/Caches/io.cybertux.cybertux/edit/` |
 
 **Portable mode:** if a file named `portable.txt` sits next to the program, everything except
 passwords is stored in a `data` folder beside it instead. The Windows portable zip comes with
@@ -212,6 +240,9 @@ cargo build --release
 
 **Windows**: install Rust with the MSVC toolchain, then `cargo build --release`.
 The program ends up in `target\release\cybertux.exe`.
+
+**macOS**: `cargo build --release && packaging/macos/build-app.sh target/release/cybertux` makes
+`dist/CyberTux.app` and the disk image.
 
 </details>
 
@@ -252,6 +283,8 @@ cybertux --edgetest "sftp://user@host" 'password' /path/on/server/edge
 
 - Dragging files *out of* CyberTux onto the desktop isn't supported yet. Use Download, or the
   two-pane view.
+- On a Mac, CyberTux's menus are in its window, as on Linux and Windows. The bar at the top of the
+  screen only has the usual few: About, Preferences, Hide, Quit and Window.
 - Not yet supported: Cryptomator vaults, and Dropbox / Google Drive / OneDrive.
 - A few FTP servers list times in their own time zone without saying which. CyberTux finds out by
   itself after the first upload or comparison; if it can't, set **Timezone** in the bookmark.

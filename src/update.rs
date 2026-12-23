@@ -25,19 +25,17 @@ pub struct Release {
     sha256: String,
 }
 
-impl Release {
-    pub fn page(&self) -> String {
-        format!("{RELEASES}/tag/v{}", self.version)
-    }
-}
-
 /// How this copy of the program can be replaced by a newer one.
+// (No system has all of them.)
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Way {
     /// The AppImage is one file.
     AppImage(PathBuf),
     /// From the .tar.gz or the portable .zip: only the program itself is replaced.
     Program(PathBuf),
+    /// The whole CyberTux.app on macOS.
+    App(PathBuf),
     /// Installed with the Windows installer: that also does the update. (True: for all users.)
     Setup(bool),
     /// By a package manager, or where the user can't write: the new version is only downloaded.
@@ -93,6 +91,17 @@ fn can_write(dir: &Path) -> bool {
 }
 
 /// This looks at the disk, so not for the window's thread.
+#[cfg(target_os = "macos")]
+pub fn way() -> Way {
+    // A Mac runs an app that wasn't moved out of the downloads from a read-only place.
+    match crate::mac::bundle() {
+        Some(app) if app.parent().is_some_and(can_write) => Way::App(app),
+        _ => Way::Download,
+    }
+}
+
+/// This looks at the disk, so not for the window's thread.
+#[cfg(not(target_os = "macos"))]
 pub fn way() -> Way {
     // The releases are for this kind of processor only.
     let (Some(exe), true) = (program(), cfg!(target_arch = "x86_64")) else { return Way::Download };
@@ -113,6 +122,8 @@ pub fn way() -> Way {
 
 fn file_for(way: &Way) -> &'static str {
     match way {
+        Way::App(_) => "CyberTux-macOS.zip",
+        Way::Download if cfg!(target_os = "macos") => "CyberTux-macOS.dmg",
         Way::Setup(_) => "CyberTux-Setup.exe",
         Way::Program(_) if cfg!(windows) => "CyberTux-Windows-Portable.zip",
         Way::Program(_) => "CyberTux-linux-x86_64.tar.gz",
@@ -150,7 +161,7 @@ fn numbers(v: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(n)
 }
 
-fn is_newer(v: &str, than: &str) -> bool {
+pub fn is_newer(v: &str, than: &str) -> bool {
     matches!((numbers(v), numbers(than)), (Some(a), Some(b)) if a > b)
 }
 
@@ -182,6 +193,18 @@ pub async fn check() -> Result<Option<Release>> {
     };
     let sha256 = checksum(&sums, file).with_context(|| format!("CyberTux {version} isn't complete yet. Try again in a few minutes."))?;
     Ok(Some(Release { version, file, sha256 }))
+}
+
+/// What changed up to a version, in the words of its CHANGELOG.md.
+pub async fn changelog(version: &str) -> Result<String> {
+    let resp = client()?.get(format!("{}/download/v{version}/CHANGELOG.md", base())).send().await.and_then(|r| r.error_for_status()).map_err(unreachable)?;
+    let mut text = Vec::new();
+    let mut body = resp.bytes_stream();
+    while let Some(piece) = body.next().await {
+        text.extend_from_slice(&piece.map_err(unreachable)?);
+        ensure!(text.len() < 1 << 20, "it's too long");
+    }
+    Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
 fn sha256(p: &Path) -> Result<String> {
@@ -246,6 +269,7 @@ fn install(r: &Release, way: &Way, file: &Path, downloads: &Path) -> Result<Done
     match way {
         Way::AppImage(old) => replace(old, |new| std::fs::copy(file, new).map(|_| ()).map_err(Into::into))?,
         Way::Program(old) => replace(old, |new| unpack(file, new))?,
+        Way::App(old) => replace_app(old, file)?,
         Way::Setup(_) => return Ok(Done::Setup(file.to_path_buf())),
         Way::Download => {
             std::fs::create_dir_all(downloads)?;
@@ -253,7 +277,9 @@ fn install(r: &Release, way: &Way, file: &Path, downloads: &Path) -> Result<Done
             let names = (0..).map(|n| if n == 0 { format!("{stem}-{}.{ext}", r.version) } else { format!("{stem}-{} ({n}).{ext}", r.version) });
             let to = names.map(|n| downloads.join(n)).find(|p| !p.exists()).unwrap();
             std::fs::copy(file, &to).with_context(|| format!("Can't save it in {}", downloads.display()))?;
-            make_runnable(&to)?;
+            if cfg!(target_os = "linux") {
+                make_runnable(&to)?;
+            }
             return Ok(Done::Saved(to));
         }
     }
@@ -295,6 +321,34 @@ fn replace(old: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     })();
     if placed.is_err() {
         let _ = std::fs::remove_file(&new);
+    }
+    placed.with_context(|| format!("Can't replace {}", old.display()))
+}
+
+/// Put the app from a .zip in the place of `old`. If anything goes wrong, the old one stays.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn replace_app(old: &Path, zip: &Path) -> Result<()> {
+    let old = &old.canonicalize()?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    // On the same disk, so that putting it in place is only a change of names.
+    let work = old.with_file_name(format!(".CyberTux.{}.new", &id[..8]));
+    std::fs::create_dir(&work).with_context(|| format!("Can't replace {}", old.display()))?;
+    let placed: Result<()> = (|| {
+        // Apple's own tool keeps everything that belongs to an app (its signature too).
+        let out = Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(zip).arg(&work).output()?;
+        ensure!(out.status.success(), "can't unpack it: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let (new, away) = (work.join("CyberTux.app"), work.join("old.app"));
+        ensure!(new.join("Contents/MacOS/cybertux").is_file(), "the program isn't in the download");
+        std::fs::rename(old, &away)?;
+        if let Err(e) = std::fs::rename(&new, old) {
+            std::fs::rename(&away, old)?;
+            return Err(e.into());
+        }
+        Ok(())
+    })();
+    // (With the old one in it. This program keeps running without its file.)
+    if old.exists() {
+        let _ = std::fs::remove_dir_all(&work);
     }
     placed.with_context(|| format!("Can't replace {}", old.display()))
 }
@@ -358,6 +412,14 @@ static NEXT: Mutex<Option<Command>> = Mutex::new(None);
 /// `again`: start CyberTux again when it's updated.
 pub fn at_exit(done: &Done, again: bool) {
     let next = match done {
+        // macOS starts apps itself, also when the one that asks for it is just ending.
+        #[cfg(target_os = "macos")]
+        Done::Installed => crate::mac::bundle().filter(|_| again).map(|app| {
+            let mut c = Command::new("/usr/bin/open");
+            c.arg("-n").arg(app);
+            c
+        }),
+        #[cfg(not(target_os = "macos"))]
         Done::Installed => start_command().filter(|_| again),
         Done::Setup(file) => {
             let mut c = Command::new(file);

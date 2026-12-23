@@ -184,7 +184,7 @@ impl CyberTuxApp {
                     ui.heading("CyberTux");
                     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                     ui.add_space(4.0);
-                    ui.label("A clean-room implementation of Cyberduck for Linux and Windows.");
+                    ui.label("A clean-room implementation of Cyberduck for Linux, Windows and macOS.");
                     ui.label(RichText::new("SFTP · FTP · FTPS · WebDAV · S3 · Azure · Google Cloud Storage · Backblaze B2").small().color(muted()));
                     ui.add_space(4.0);
                     ui.label(RichText::new("© 2026 Triwarr · GNU GPL v3 or later").small().color(muted()));

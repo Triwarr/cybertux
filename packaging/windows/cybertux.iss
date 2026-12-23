@@ -1,5 +1,5 @@
 ; Inno Setup script for the CyberTux Windows installer.
-; Build: iscc /DAppVersion=0.6.1 /DSourceExe=path\to\cybertux.exe packaging\windows\cybertux.iss
+; Build: iscc /DAppVersion=0.7.0 /DSourceExe=path\to\cybertux.exe packaging\windows\cybertux.iss
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"

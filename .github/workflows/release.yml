@@ -1,6 +1,6 @@
 name: Build and release
 
-# Every push builds Linux and Windows downloads (kept as workflow artifacts).
+# Every push builds Linux, Windows and macOS downloads (kept as workflow artifacts).
 # They are published as a GitHub release when a version tag (v1.2.3) is pushed, or when the
 # message of a commit on main contains "[release]": then the tag is made from the version in
 # Cargo.toml.
@@ -219,12 +219,81 @@ jobs:
             dist/CyberTux-Setup.exe
             dist/CyberTux-Windows-Portable.zip
 
+  # GitHub often has no Apple processors free, so an Intel Mac makes the app for both.
+  macos:
+    name: macOS (app for Apple and Intel processors)
+    runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --release --locked --target x86_64-apple-darwin
+      - name: Build
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+      - name: Package the app
+        run: |
+          packaging/macos/build-app.sh target/{aarch64,x86_64}-apple-darwin/release/cybertux
+          dist/CyberTux.app/Contents/MacOS/cybertux --version
+          lipo dist/CyberTux.app/Contents/MacOS/cybertux -verify_arch arm64 x86_64
+      - name: Self-test against local SFTP, FTP, WebDAV and S3 servers
+        run: packaging/ci/mac_selftest.sh dist/CyberTux.app "$RUNNER_TEMP/srv"
+      - name: Test updating
+        run: packaging/ci/mac_update.sh dist "$RUNNER_TEMP/update"
+      - name: Test the window
+        run: packaging/ci/mac_window.sh dist/CyberTux-macOS.dmg "$RUNNER_TEMP/srv/ftp"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-macos-intel
+          path: mac-*.png
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/CyberTux-macOS.dmg
+            dist/CyberTux-macOS.zip
+
+  # The same app on an Apple processor. A release doesn't wait for this.
+  macos-arm:
+    name: macOS on an Apple processor
+    needs: macos
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: dist
+      - name: Self-test against local SFTP, FTP, WebDAV and S3 servers
+        run: |
+          ditto -x -k dist/CyberTux-macOS.zip dist
+          packaging/ci/mac_selftest.sh dist/CyberTux.app "$RUNNER_TEMP/srv"
+      - name: Test updating
+        run: packaging/ci/mac_update.sh dist "$RUNNER_TEMP/update"
+      - name: Test the window
+        run: packaging/ci/mac_window.sh dist/CyberTux-macOS.dmg "$RUNNER_TEMP/srv/ftp"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-macos-apple
+          path: mac-*.png
+          if-no-files-found: ignore
+
   release:
     name: Publish release
     if: >-
       startsWith(github.ref, 'refs/tags/v') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]'))
-    needs: [linux, windows]
+    needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -237,15 +306,23 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: out
-          pattern: "{linux,windows}"
+          pattern: "{linux,windows,macos}"
           merge-multiple: true
-      - name: Checksums
-        run: cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      # CyberTux shows CHANGELOG.md when it offers an update. The page of the release gets the
+      # part about this version.
+      - name: Changelog and checksums
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          awk -v v="$V" '/^## / { on = ($2 == v) } on' CHANGELOG.md | sed "s/^## .*/## What's new in $V/" > new.md
+          test -s new.md
+          { cat packaging/RELEASE_NOTES.md; echo; cat new.md; echo; echo "[Changes in earlier versions](https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.md)"; } > notes.md
+          cp CHANGELOG.md out/
+          cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           name: CyberTux ${{ steps.version.outputs.tag }}
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          body_path: packaging/RELEASE_NOTES.md
+          body_path: notes.md
           prerelease: ${{ contains(steps.version.outputs.tag, '-') }}
           files: out/*

@@ -35,7 +35,7 @@ impl Filter {
     /// Whether to leave out the item with this path (relative to the synchronized folder).
     pub fn skips(&self, rel: &str) -> bool {
         let name = rel.rsplit('/').next().unwrap_or(rel);
-        is_temp_name(name) || self.0.iter().any(|p| glob(p, if p.contains('/') { rel } else { name }))
+        is_temp_name(name) || cfg!(target_os = "macos") && name == ".DS_Store" || self.0.iter().any(|p| glob(p, if p.contains('/') { rel } else { name }))
     }
 }
 
@@ -74,15 +74,17 @@ pub fn name_matches(query: &str, name: &str) -> bool {
     }
 }
 
-/// File names that only differ in case are the same file on Windows.
-fn key(rel: &str) -> String {
-    if cfg!(windows) { rel.to_lowercase() } else { rel.to_string() }
-}
+use crate::files::name_key as key;
 
 /// For names that may be the same file on another computer: without the difference between
 /// upper and lower case, and between the two ways to store an accent.
 pub fn fold(name: &str) -> String {
-    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(name).to_lowercase()
+    compose(name).to_lowercase()
+}
+
+/// The usual way to store accents.
+pub fn compose(name: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(name).into_owned()
 }
 
 // ---------------------------------------------------------------- scanning
@@ -158,7 +160,7 @@ pub fn scan_local(root: &Path, filter: &Filter, cancel: &AtomicBool, count: &Ato
             }
         };
         for e in entries {
-            let Ok(name) = e.file_name().into_string() else {
+            let Some(name) = e.file_name().to_str().map(|_| crate::files::name_of(&e.path())) else {
                 let shown = e.file_name().to_string_lossy().into_owned();
                 out.blocked.push(Blocked { rel: join_rel(&rel_dir, &shown), why: "its name isn't valid text".into(), link: false });
                 continue;
@@ -1364,7 +1366,7 @@ mod tests {
         // README.md was renamed to Readme.md here; é is stored in two ways.
         let l = local(vec![l("Readme.md", 5, 900), ld("Caf\u{e9}"), l("Caf\u{e9}/menu.txt", 1, 1), l("Caf\u{e9}/new.txt", 1, 1)]);
         let r = remote(vec![e("README.md", 5, 100), ed("Cafe\u{301}"), e("Cafe\u{301}/menu.txt", 1, 1), e("Cafe\u{301}/there.txt", 1, 1)]);
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             return; // there the names are the same to begin with
         }
         let p = compare(&roots(), &l, &r, &Memory::default(), Direction::Upload, true, KEPT);
@@ -1418,7 +1420,10 @@ mod tests {
         assert_eq!(acts(&LocalScan { items: saved, blocked: vec![], disk: 1 }, false), ["Upload a.txt"]);
         // A file that became a folder, and one whose name is written differently now.
         let now = local(vec![ld("a.txt"), l("a.txt/in.txt", 1, 1), l("B.txt", 1, 1), ld("d"), l("d/c.txt", 1, 1)]);
-        if !cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
+            // Here it's the same file, so the old name goes first.
+            assert_eq!(acts(&now, true), ["DeleteRemote a.txt", "MkdirRemote a.txt", "Upload a.txt/in.txt", "DeleteRemote b.txt", "Upload B.txt"]);
+        } else {
             assert_eq!(acts(&now, true), ["Upload B.txt", "DeleteRemote a.txt", "MkdirRemote a.txt", "Upload a.txt/in.txt", "DeleteRemote b.txt"]);
         }
     }
