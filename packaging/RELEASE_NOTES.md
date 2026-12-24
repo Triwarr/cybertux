@@ -8,6 +8,9 @@
 | 🪟 Windows portable | CyberTux-Windows-Portable.zip: unzip and run `CyberTux.exe` |
 | 🍎 macOS 11 or newer, Apple and Intel processors | **CyberTux-macOS.dmg**: open it and drag CyberTux to Applications |
 
+`SHA256SUMS.txt.sig` is the signature of the checksums. CyberTux checks it when it updates itself, and
+[you can check it too](https://github.com/Triwarr/cybertux/blob/main/packaging/SIGNING.md).
+
 Windows may show "Windows protected your PC" the first time, because the program isn't signed
 with a paid certificate: click **More info → Run anyway**.
 

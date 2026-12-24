@@ -1,9 +1,8 @@
 //! Signatures of releases (Ed25519). The list with the checksums of a release is signed with a
 //! secret key that only the maker of CyberTux has; the public key is part of this program. So
-//! someone who takes over the download page still can't get anything installed.
+//! someone who changes the files on the download page still can't get anything installed.
 //!
-//! As long as `packaging/update-key.pub` is empty, releases aren't signed and only the checksum
-//! counts. How to turn it on: `packaging/SIGNING.md`.
+//! How it works, and what to do when the key changes: `packaging/SIGNING.md`.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -17,6 +16,12 @@ const VAR: &str = "CYBERTUX_SIGNING_KEY";
 /// The key that releases have to be signed with, if there is one.
 pub fn key() -> Option<&'static str> {
     Some(include_str!("../packaging/update-key.pub").trim()).filter(|k| !k.is_empty())
+}
+
+/// For tests, a release has a key of its own. (The updater only takes that from a server on this
+/// same computer.)
+pub fn test_key() -> Option<String> {
+    std::env::var("CYBERTUX_UPDATE_TEST_KEY").ok().filter(|k| !k.trim().is_empty())
 }
 
 /// The version is signed too: an old list can't be passed off as that of a newer release.
@@ -53,6 +58,7 @@ pub fn make(file: &str) -> Result<()> {
     let mut f = o.open(file).with_context(|| format!("Can't make {file}"))?;
     writeln!(f, "{secret}")?;
     f.sync_all()?;
+    std::fs::write(format!("{file}.pub"), format!("{public}\n"))?;
     println!("The secret key is in {file}. Keep a copy in a safe place, and never give it to anyone.");
     println!("The public key, for packaging/update-key.pub:\n\n{public}\n");
     Ok(())
@@ -61,7 +67,7 @@ pub fn make(file: &str) -> Result<()> {
 /// `cybertux --sign-update VERSION SHA256SUMS.txt`, for when a release is made. Writes the signature
 /// beside the list.
 pub fn sign_file(version: &str, file: &str) -> Result<()> {
-    let Some(public) = key() else {
+    let Some(public) = test_key().or_else(|| key().map(String::from)) else {
         println!("packaging/update-key.pub is empty: this release isn't signed.");
         return Ok(());
     };
@@ -69,8 +75,8 @@ pub fn sign_file(version: &str, file: &str) -> Result<()> {
     let Some(secret) = secret else { bail!("Releases have to be signed, but the secret {VAR} isn't there") };
     let sums = std::fs::read_to_string(file).with_context(|| format!("Can't read {file}"))?;
     let (signature, ours) = sign(&secret, version, &sums)?;
-    ensure!(ours == public, "The secret key doesn't belong to packaging/update-key.pub. Nobody could update to this release");
-    check(public, version, &sums, &signature)?;
+    ensure!(ours == public.trim(), "The secret key doesn't belong to packaging/update-key.pub. Nobody could update to this release");
+    check(&public, version, &sums, &signature)?;
     std::fs::write(format!("{file}.sig"), signature + "\n")?;
     println!("Signed {file} of CyberTux {version}.");
     Ok(())
@@ -96,9 +102,7 @@ mod tests {
 
     #[test]
     fn our_key_is_a_key() {
-        // A mistake in that file would stop everybody's updates.
-        if let Some(k) = key() {
-            assert_eq!(STANDARD.decode(k).unwrap().len(), 32);
-        }
+        // A mistake in that file would stop everybody's updates, or leave them unchecked.
+        assert_eq!(STANDARD.decode(key().expect("packaging/update-key.pub is empty")).unwrap().len(), 32);
     }
 }

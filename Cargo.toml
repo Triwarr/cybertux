@@ -1,6 +1,6 @@
 [package]
 name = "cybertux"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 description = "A native file transfer client for Linux, Windows and macOS: SFTP, FTP, WebDAV, S3 and more"
 license = "GPL-3.0-or-later"

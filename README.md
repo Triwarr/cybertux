@@ -159,6 +159,8 @@ release is built automatically by GitHub from the source code in this repository
   Keyring on Linux, Credential Manager on Windows, Keychain on macOS), never in plain text.
 - **Knows who it's talking to**: SSH host keys, SSH certificate authorities, and self-signed TLS
   certificates that are remembered by their fingerprint. You're warned when one changes.
+- **Signed updates**: CyberTux only installs an update that carries the signature of its maker
+  ([how that works](packaging/SIGNING.md)).
 - Light and dark mode, following your system or set by hand (View → Appearance), and larger or
   smaller text.
 - **Welcome to the Future**: your files in a live 3D datacenter, where every transfer is a machine

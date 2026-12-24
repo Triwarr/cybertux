@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.1 (24 December 2026)
+
+- **Signed updates.** From this version on, CyberTux only installs an update that's signed with the key
+  of its maker. A download that was changed or replaced on the way is refused, even when its checksum
+  was changed along with it. How to check a download yourself is in
+  [SIGNING.md](https://github.com/Triwarr/cybertux/blob/main/packaging/SIGNING.md).
+
 ## 0.10.0 (24 December 2026)
 
 **Your work is safer**

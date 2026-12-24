@@ -193,6 +193,9 @@ CyberTux tells you when there's a new version, and only downloads it when you sa
 Download Latest Version…** looks right away, and so does `cybertux --update` in a terminal. **What's
 New** shows what changed.
 
+Every update is signed by the maker of CyberTux. If the signature is missing or isn't right, CyberTux
+says so and keeps the version you have.
+
 ## When something doesn't work
 
 - **It can't connect.** The message says what to check: the name of the server, the port, or your

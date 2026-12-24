@@ -141,8 +141,8 @@ fn base() -> String {
 
 /// The key that a release has to be signed with. (A test server on this computer has its own.)
 fn key() -> Option<String> {
-    match std::env::var("CYBERTUX_UPDATE_TEST_KEY") {
-        Ok(k) if base() != RELEASES => Some(k),
+    match signing::test_key() {
+        Some(k) if base() != RELEASES => Some(k),
         _ => signing::key().map(String::from),
     }
 }

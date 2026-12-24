@@ -60,9 +60,14 @@ jobs:
           cp CyberTux-linux-x86_64.tar.gz "$RUNNER_TEMP/hub"
           cp target/release/cybertux "$RUNNER_TEMP/old/cybertux"
           echo "not the original" >> "$RUNNER_TEMP/old/cybertux"
-          python3 packaging/ci/release_server.py 21800 99.0.0 "$RUNNER_TEMP/hub" &
-          sleep 2
-          CYBERTUX_UPDATE_SERVER=http://127.0.0.1:21800 "$RUNNER_TEMP/old/cybertux" --update
+          python3 packaging/ci/release_server.py 21800 99.0.0 "$RUNNER_TEMP/hub" "$PWD/target/release/cybertux" &
+          sleep 4
+          export CYBERTUX_UPDATE_SERVER=http://127.0.0.1:21800
+          cp "$RUNNER_TEMP/old/cybertux" before
+          # It isn't signed with the real key: then nothing may be installed.
+          if "$RUNNER_TEMP/old/cybertux" --update; then echo "a wrong signature was accepted"; exit 1; fi
+          cmp before "$RUNNER_TEMP/old/cybertux"
+          CYBERTUX_UPDATE_TEST_KEY=$(cat "$RUNNER_TEMP/hub.pub") "$RUNNER_TEMP/old/cybertux" --update
           cmp target/release/cybertux "$RUNNER_TEMP/old/cybertux"
           kill %1
       - uses: actions/upload-artifact@v4
@@ -144,17 +149,23 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\hub" | Out-Null
           Copy-Item dist\CyberTux-Setup.exe, dist\CyberTux-Windows-Portable.zip "$env:RUNNER_TEMP\hub"
-          Start-Process python -ArgumentList "packaging\ci\release_server.py", "21800", "99.0.0", "$env:RUNNER_TEMP\hub" -NoNewWindow
-          Start-Sleep -Seconds 4
+          Start-Process python -ArgumentList "packaging\ci\release_server.py", "21800", "99.0.0", "$env:RUNNER_TEMP\hub", "dist\CyberTux\CyberTux.exe" -NoNewWindow
+          for ($i = 0; $i -lt 60 -and -not (Test-Path "$env:RUNNER_TEMP\hub.pub"); $i++) { Start-Sleep 1 }
+          Start-Sleep -Seconds 2
           $env:CYBERTUX_UPDATE_SERVER = "http://127.0.0.1:21800"
-          function Update([string]$exe) {
+          function Update([string]$exe, [bool]$good = $true) {
             $p = Start-Process -FilePath $exe -ArgumentList "--update" -PassThru -NoNewWindow -RedirectStandardOutput out.txt -RedirectStandardError err.txt
             if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "the update hangs" }
             Get-Content out.txt, err.txt
-            if ($p.ExitCode -ne 0) { throw "updating $exe failed with exit code $($p.ExitCode)" }
+            if ($good -and $p.ExitCode -ne 0) { throw "updating $exe failed with exit code $($p.ExitCode)" }
+            if (-not $good -and $p.ExitCode -eq 0) { throw "a wrong signature was accepted" }
           }
           # Portable: the program is replaced while it runs.
           $port = "$env:RUNNER_TEMP\portable\CyberTux"
+          # It isn't signed with the real key: then nothing may be installed.
+          Update "$port\CyberTux.exe" $false
+          if (@(Get-ChildItem "$port\CyberTux.exe.*.old").Count -ne 0) { throw "replaced with a wrong signature" }
+          $env:CYBERTUX_UPDATE_TEST_KEY = Get-Content "$env:RUNNER_TEMP\hub.pub"
           Update "$port\CyberTux.exe"
           if (@(Get-ChildItem "$port\CyberTux.exe.*.old").Count -ne 1) { throw "the portable program wasn't replaced" }
           $p = Start-Process "$port\CyberTux.exe" -ArgumentList "--version" -Wait -PassThru -NoNewWindow
@@ -169,7 +180,7 @@ jobs:
           Start-Sleep 5
           if (Get-Process CyberTux -ErrorAction SilentlyContinue) { throw "started without being asked to" }
           # From the window, CyberTux starts again afterwards.
-          Remove-Item Env:CYBERTUX_UPDATE_SERVER
+          Remove-Item Env:CYBERTUX_UPDATE_SERVER, Env:CYBERTUX_UPDATE_TEST_KEY
           $setup = Start-Process dist\CyberTux-Setup.exe -ArgumentList "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/relaunch=1", "/CURRENTUSER" -PassThru
           for ($i = 0; $i -lt 60 -and -not ($new = Get-Process CyberTux -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
           if (-not $new) { throw "CyberTux didn't start again after the update" }
@@ -291,16 +302,16 @@ jobs:
           { cat packaging/RELEASE_NOTES.md; echo; cat new.md; echo; echo "[Changes in earlier versions](https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.md)"; } > notes.md
           cp CHANGELOG.md out/
           cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-      # Only when there's a key in packaging/update-key.pub: see packaging/SIGNING.md.
+      # Stops the release when the secret is missing or isn't the right one: see packaging/SIGNING.md.
       - name: Sign the checksums
         env:
           CYBERTUX_SIGNING_KEY: ${{ secrets.CYBERTUX_SIGNING_KEY }}
         run: |
           V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [ -s packaging/update-key.pub ] || { echo "There's no key yet: not signed"; exit 0; }
           sudo apt-get update && { sudo apt-get install -y libgtk-3-0t64 libdbus-1-3 || sudo apt-get install -y libgtk-3-0 libdbus-1-3; }
           mkdir -p "$RUNNER_TEMP/sign" && tar xzf out/CyberTux-linux-x86_64.tar.gz -C "$RUNNER_TEMP/sign"
           "$RUNNER_TEMP"/sign/cybertux/cybertux --sign-update "$V" out/SHA256SUMS.txt
+          test -s out/SHA256SUMS.txt.sig
       - uses: softprops/action-gh-release@v2
         with:
           name: CyberTux ${{ steps.version.outputs.tag }}
