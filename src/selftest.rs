@@ -8,6 +8,7 @@ use crate::model::RemoteEntry;
 use crate::remote::{Progress, Remote, SharedRemote};
 use crate::resume::{mtime, system_time};
 use crate::store::OverwriteMode;
+use crate::upload::Base;
 use crate::sync::{self, Direction, Filter, Roots};
 use crate::transfers::{Answer, Answers, Question, CopyJob, Job, Queue, RelayJob, Request, Status, SyncJob, Transfer};
 use anyhow::{bail, ensure, Context, Result};
@@ -32,7 +33,8 @@ pub async fn run(url: &str, secret: Option<String>, extra: &[(String, String)]) 
             "endpoint" => bm.host = v.clone(),
             "region" => bm.region = v.clone(),
             "user" => bm.username = v.clone(),
-            "insecure" => bm.accept_invalid_certs = v == "1",
+            // An untrusted certificate is always pinned for the test, see log_in().
+            "insecure" => {}
             _ => {}
         }
     }
@@ -152,7 +154,6 @@ pub async fn run(url: &str, secret: Option<String>, extra: &[(String, String)]) 
     let get = |n: &str| extra.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
     if let Some(url) = get("to") {
         let mut bm = parse_quick_connect(&url).context("bad url")?;
-        bm.accept_invalid_certs = true;
         if let Some(u) = get("touser") {
             bm.username = u;
         }
@@ -182,7 +183,19 @@ async fn log_in(bm: &crate::model::Bookmark, secret: Option<String>) -> Result<(
                 println!("host key {fingerprint} unknown -> trusting for test");
                 Remote::connect(bm, secret, Some(key.clone())).await
             }
-            _ => Err(e),
+            _ => match crate::cert::issue_of(&e) {
+                Some(i) if i.before.is_none() && !i.why.is_empty() => {
+                    println!("certificate {} not trusted ({}) -> pinning it for the test", i.fingerprint, i.why);
+                    let mut bm = bm.clone();
+                    bm.pin_cert(&"00:".repeat(32).trim_end_matches(':').to_string());
+                    let refused = Remote::connect(&bm, secret.clone(), None).await.err().and_then(|e| crate::cert::issue_of(&e));
+                    ensure!(refused.is_some_and(|r| r.before.is_some() && r.fingerprint == i.fingerprint), "another pinned certificate wasn't refused");
+                    println!("another pinned certificate is refused ok");
+                    bm.pin_cert(&i.fingerprint);
+                    Remote::connect(&bm, secret, None).await
+                }
+                _ => Err(e),
+            },
         },
         ok => ok,
     }
@@ -199,6 +212,10 @@ struct Bench<'a> {
 
 impl Bench<'_> {
     fn start(&self, job: Job, overwrite: OverwriteMode, from: Option<&Transfer>) -> Arc<Transfer> {
+        self.start_edited(job, overwrite, from, None)
+    }
+
+    fn start_edited(&self, job: Job, overwrite: OverwriteMode, from: Option<&Transfer>, base: Option<Arc<Base>>) -> Arc<Transfer> {
         let req = Request {
             remote: self.remote.clone(),
             job,
@@ -210,6 +227,7 @@ impl Bench<'_> {
             done: from.map(|t| t.done()).unwrap_or_default(),
             partials: from.map(|t| t.partials()).unwrap_or_default(),
             start_over: false,
+            base,
             on_done: None,
             notify: Arc::new(|_, _| {}),
         };
@@ -279,7 +297,7 @@ impl Bench<'_> {
         let names = describe(&plan.items);
         let items: Vec<_> = plan.items.into_iter().filter(|i| i.on).collect();
         if !items.is_empty() {
-            let job = SyncJob { local: roots.0.to_path_buf(), remote: roots.1.to_string(), items, remote_dirs: plan.remote_dirs, watch: None };
+            let job = SyncJob { local: roots.0.to_path_buf(), remote: roots.1.to_string(), items, remote_dirs: plan.remote_dirs, watch: None, trash: None };
             self.run(Job::Sync(Arc::new(job))).await?;
         }
         Ok(names)
@@ -461,6 +479,7 @@ async fn engine(remote: &SharedRemote, base: &str, tmp: &Path) -> Result<()> {
     println!("keep both / skip ok");
 
     ask_test(&b, base, tmp, old).await?;
+    edit_test(&b, &join_path(base, "edited"), &tmp.join("edited"), old).await?;
 
     // A folder with a file that can't be read: the rest still goes through, and it says so.
     #[cfg(unix)]
@@ -565,6 +584,90 @@ fn copy(items: Vec<RemoteEntry>, dest: &str, name: Option<&str>) -> Job {
 }
 
 /// Copy, Paste and Duplicate. `names` are the files in the folder "tree".
+/// A file that's being edited here is changed by someone else on the server.
+async fn edit_test(b: &Bench<'_>, dir: &str, tmp: &Path, old: i64) -> Result<()> {
+    std::fs::create_dir_all(tmp)?;
+    b.remote.mkdir(dir).await?;
+    let there = join_path(dir, "page.html");
+    let (mine, theirs) = (tmp.join("page.html"), tmp.join("theirs.html"));
+    let put = |base: &Arc<Base>| b.start_edited(Job::Upload { local: mine.clone(), remote_dir: dir.into(), exact: Some(there.clone()), numbered: false }, OverwriteMode::Overwrite, None, Some(base.clone()));
+    let refused = |s: Status, t: &Transfer, what: &str| -> Result<crate::upload::ChangedThere> {
+        ensure!(matches!(s, Status::Failed(_)), "{what}: expected a refusal, got {s:?}");
+        t.changed_there().with_context(|| format!("{what}: refused for another reason: {s:?}"))
+    };
+    write(&mine, b"the page as it was", old)?;
+    b.remote.upload(&mine, &there, &Arc::default()).await?;
+    let base = Base::new(b.remote.version(&there).await?);
+    ensure!(base.get().is_some(), "no version of the file");
+
+    // Nobody else touched it: every save arrives, also when they come quickly after each other.
+    for i in 0..3 {
+        write(&mine, format!("my change {i} {}", "x".repeat(i)).as_bytes(), old + 100 + i as i64)?;
+        let t = put(&base);
+        let s = b.wait(&t).await;
+        ensure!(s == Status::Done, "saving {i}: {s:?}");
+    }
+    write(&mine, b"two saves", old + 200)?;
+    let (t1, t2) = (put(&base), put(&base));
+    ensure!(b.wait(&t1).await == Status::Done && b.wait(&t2).await == Status::Done, "two saves at once: {:?} {:?}", t1.status(), t2.status());
+    ensure!(b.read(&there, tmp).await? == b"two saves", "the last save isn't there");
+
+    // Someone else changed it: that stays, also after another attempt.
+    write(&theirs, b"changed by someone else", old + 300)?;
+    b.remote.upload(&theirs, &there, &Arc::default()).await?;
+    write(&mine, b"my own idea", old + 400)?;
+    let mut now = None;
+    for _ in 0..2 {
+        let t = put(&base);
+        now = refused(b.wait(&t).await, &t, "a change on the server")?.now;
+        ensure!(b.read(&there, tmp).await? == b"changed by someone else", "someone else's change was overwritten");
+    }
+    ensure!(b.parts(&there).await?.is_empty(), "an unfinished upload was left behind");
+    // "Overwrite" is about what was shown.
+    base.set(now);
+    let t = put(&base);
+    ensure!(b.wait(&t).await == Status::Done && b.read(&there, tmp).await? == b"my own idea", "Overwrite: {:?}", t.status());
+
+    // It changes while a big version is on its way.
+    if !matches!(**b.remote, Remote::Cloud(_)) {
+        const BIG: usize = 3_000_000;
+        write(&mine, &pattern(BIG, 5), old + 500)?;
+        let aside = join_path(dir, "aside.html");
+        b.remote.upload(&theirs, &aside, &Arc::default()).await?;
+        limits::UPLOAD.set(BIG as u64);
+        let t = put(&base);
+        let t0 = Instant::now();
+        while t.progress.done.load(Ordering::Relaxed) < BIG as u64 / 3 && t.is_active() && t0.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let swapped = b.remote.rename_over(&aside, &there).await;
+        let s = b.wait(&t).await;
+        limits::UPLOAD.set(0);
+        if swapped? {
+            refused(s, &t, "a change during the upload")?;
+            ensure!(b.read(&there, tmp).await? == b"changed by someone else", "a change during the upload was overwritten");
+        } else {
+            println!("edited: this server can't replace a file by renaming, so a change during the upload wasn't tested");
+        }
+        base.set(b.remote.version(&there).await?);
+        write(&mine, b"small again", old + 600)?;
+    }
+
+    // It's deleted there: it doesn't come back by itself.
+    b.remote.delete(&there, false, false).await?;
+    let t = put(&base);
+    ensure!(refused(b.wait(&t).await, &t, "a deleted file")?.now.is_none(), "a deleted file: it's still there?");
+    ensure!(b.remote.version(&there).await?.is_none(), "a deleted file came back");
+    base.set(None);
+    let t = put(&base);
+    ensure!(b.wait(&t).await == Status::Done, "uploading it again: {:?}", t.status());
+    // A new name that's in use after all.
+    let t = put(&Base::new(None));
+    ensure!(refused(b.wait(&t).await, &t, "a name in use")?.now.is_some(), "a name in use: which version is it?");
+    println!("edited files never overwrite someone else's change ok");
+    b.remote.delete(dir, true, false).await
+}
+
 async fn copy_tests(b: &Bench<'_>, base: &str, tmp: &Path, names: &[String], old: i64) -> Result<()> {
     let remote = b.remote;
     let itself = remote.copies_by_itself().await;
@@ -963,7 +1066,42 @@ async fn sync_tests(b: &Bench<'_>, there: &str, here: &Path, old: i64) -> Result
     let left: HashSet<String> = b.remote.list(there).await?.into_iter().map(|e| e.name).collect();
     ensure!(!left.contains("img") && left.contains("keep.tmp") && left.contains("index.html"), "after deleting: {left:?}");
     println!("sync: deletes only what it should ok");
+
+    // Into the trash folder on the server, next to the synchronized one.
+    let cloud = matches!(**b.remote, Remote::Cloud(_));
+    for (round, inside) in [(1, false), (2, true)] {
+        write(&here.join("old/a.txt"), b"from here", old)?;
+        write(&here.join("b.txt"), format!("round {round}").as_bytes(), old + round)?;
+        b.sync(roots, Direction::Upload, true, "*.tmp").await?;
+        std::fs::remove_dir_all(here.join("old"))?;
+        std::fs::remove_file(here.join("b.txt"))?;
+        let plan = b.plan(roots, Direction::Upload, true, "*.tmp").await?;
+        ensure!(plan.items.iter().all(|i| i.act.is_delete()) && plan.items.len() >= 2, "before the trash: {:?}", describe(&plan.items));
+        // The second time, nothing can be made beside it: a file is in the way.
+        let mut place = sync::trash_place(there, cloud);
+        if inside {
+            place = join_path(&join_path(there, "index.html"), "x");
+        }
+        if inside && cloud {
+            continue; // there, any name will do
+        }
+        let job = SyncJob { local: here.to_path_buf(), remote: there.to_string(), items: plan.items, remote_dirs: plan.remote_dirs, watch: None, trash: Some(place.clone()) };
+        b.run(Job::Sync(Arc::new(job))).await?;
+        let place = if inside { sync::trash_inside(there, &place) } else { place };
+        ensure!(b.read(&join_path(&place, "old/a.txt"), tmp_of(here)).await? == b"from here", "old/a.txt isn't in the trash");
+        ensure!(b.read(&join_path(&place, "b.txt"), tmp_of(here)).await? == format!("round {round}").as_bytes(), "b.txt isn't in the trash");
+        let left: HashSet<String> = b.remote.list(there).await?.into_iter().map(|e| e.name).collect();
+        ensure!(!left.contains("b.txt") && !left.contains("old"), "still there after moving to the trash: {left:?}");
+        let p = b.plan(roots, Direction::Mirror, false, "*.tmp").await?;
+        ensure!(p.items.is_empty(), "the trash folder is synchronized too: {:?}", describe(&p.items));
+    }
+    b.remote.delete(&join_path(&crate::model::parent_path(there), sync::TRASH), true, false).await?;
+    println!("sync: the trash folder on the server ok");
     Ok(())
+}
+
+fn tmp_of(here: &Path) -> &Path {
+    here.parent().unwrap()
 }
 
 /// Some time can pass between comparing and starting. Whatever changed meanwhile isn't
@@ -979,7 +1117,7 @@ async fn stale_test(b: &Bench<'_>, there: &str, here: &Path, old: i64) -> Result
     };
     let start = |plan: sync::Plan| {
         let items = plan.items.into_iter().map(|i| sync::Item { on: true, ..i }).collect();
-        let job = SyncJob { local: here.to_path_buf(), remote: there.to_string(), items, remote_dirs: plan.remote_dirs, watch: None };
+        let job = SyncJob { local: here.to_path_buf(), remote: there.to_string(), items, remote_dirs: plan.remote_dirs, watch: None, trash: None };
         b.start(Job::Sync(Arc::new(job)), OverwriteMode::Overwrite, None)
     };
     for (direction, want) in [(Direction::Upload, ["DeleteRemote gone.txt", "Upload both.txt"]), (Direction::Download, ["DeleteLocal gone.txt", "Download both.txt"])] {
@@ -1034,7 +1172,7 @@ async fn watch_test(b: &Bench<'_>, there: &str, here: &Path) -> Result<()> {
             batches.lock().unwrap().push(describe(&items));
             let (tx, rx) = tokio::sync::oneshot::channel();
             let tx = Mutex::new(Some(tx));
-            let job = Job::Sync(Arc::new(SyncJob { local: here.clone(), remote: there.clone(), items, remote_dirs: HashSet::new(), watch: Some(1) }));
+            let job = Job::Sync(Arc::new(SyncJob { local: here.clone(), remote: there.clone(), items, remote_dirs: HashSet::new(), watch: Some(1), trash: None }));
             let req = Request {
                 remote: remote.clone(),
                 job,
@@ -1046,6 +1184,7 @@ async fn watch_test(b: &Bench<'_>, there: &str, here: &Path) -> Result<()> {
                 done: Default::default(),
                 partials: HashSet::new(),
                 start_over: false,
+                base: None,
                 on_done: None,
                 notify: Arc::new(move |t: &Transfer, _| {
                     if let Some(tx) = tx.lock().unwrap().take() {

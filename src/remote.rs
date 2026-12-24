@@ -127,7 +127,7 @@ pub async fn guard<T, E: Into<anyhow::Error>>(prog: &Progress, limit: u64, f: im
 pub const STALL: u64 = 90;
 
 /// What identifies the contents of a file on the server.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Version {
     pub size: Option<u64>,
     pub modified: Option<i64>,

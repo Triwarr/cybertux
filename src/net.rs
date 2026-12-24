@@ -171,6 +171,18 @@ pub fn untrusted_certificate(e: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// A certificate the user has to look at, somewhere behind an error.
+pub fn cert_issue(e: &(dyn std::error::Error + 'static)) -> Option<crate::cert::CertIssue> {
+    let mut next = Some(e);
+    while let Some(c) = next {
+        if let Some(rustls::Error::Other(o)) = c.downcast_ref().or_else(|| wrapped(c)) {
+            return o.0.downcast_ref().cloned();
+        }
+        next = c.source();
+    }
+    None
+}
+
 /// The error inside an `io::Error` (`source()` skips it), or inside one in there.
 fn wrapped<'a, T: std::error::Error + 'static>(e: &'a (dyn std::error::Error + 'static)) -> Option<&'a T> {
     let inside = e.downcast_ref::<std::io::Error>()?.get_ref()?;

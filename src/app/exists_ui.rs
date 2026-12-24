@@ -94,7 +94,7 @@ impl CyberTuxApp {
     }
 }
 
-fn looks(ui: &mut egui::Ui, title: &str, l: &Looks, newer: bool) {
+pub(super) fn looks(ui: &mut egui::Ui, title: &str, l: &Looks, newer: bool) {
     egui::Frame::new().fill(toolbar_bg()).corner_radius(6).inner_margin(10.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {

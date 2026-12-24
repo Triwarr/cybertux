@@ -22,7 +22,7 @@ impl Leftover {
 }
 
 /// The same account on the same server.
-fn same_place(a: &Bookmark, b: &Bookmark) -> bool {
+pub(super) fn same_place(a: &Bookmark, b: &Bookmark) -> bool {
     a.protocol == b.protocol && a.host.trim().eq_ignore_ascii_case(b.host.trim()) && a.port == b.port && a.username.trim() == b.username.trim() && a.root == b.root
 }
 
@@ -49,10 +49,10 @@ impl CyberTuxApp {
         self.noted.0 = Instant::now();
         self.servers.retain(|(r, _)| r.strong_count() > 0);
         let server = |r: &SharedRemote| self.servers.iter().find(|(w, _)| w.upgrade().is_some_and(|x| Arc::ptr_eq(&x, r))).map(|(_, b)| b);
-        // A download that's only for looking at the file isn't of use later.
+        // Files that are being edited are kept by themselves (see `edit`), and a download that's only for looking at the file isn't of use later.
         let passing = |t: &Transfer| matches!(&t.job, Job::Download { local_dir, .. } if self.edit_copies.contains(local_dir));
         let mut all: Vec<Saved> = self.leftovers.iter().map(|l| l.saved.clone()).collect();
-        all.extend(self.queue.items.iter().filter(|t| !passing(t)).filter_map(|t| Saved::of(t, server(&t.remote)?)));
+        all.extend(self.queue.items.iter().filter(|t| !passing(t) && t.base.is_none()).filter_map(|t| Saved::of(t, server(&t.remote)?)));
         unfinished::save(&all);
         self.noted.1 = what;
     }

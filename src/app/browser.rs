@@ -145,6 +145,7 @@ impl CyberTuxApp {
             }
             ui.label(RichText::new(&self.status).size(12.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.schedule_status(ui);
                 if let Some(s) = &self.session {
                     let secure = !matches!(s.bm.protocol, Protocol::Ftp | Protocol::WebDav)
                         && !(s.bm.protocol.is_cloud() && crate::cloud::base_url(&s.bm).starts_with("http://"));
@@ -153,12 +154,13 @@ impl CyberTuxApp {
                     icons::paint(ui.painter(), r, if secure { Icon::Lock } else { Icon::Unlock }, if secure { success() } else { error() });
                     resp.on_hover_text(if secure { "Encrypted connection" } else { "Unencrypted connection: passwords are sent in plain text" });
                 }
-                if !self.edits.is_empty() {
-                    let names: Vec<String> = self.edits.iter().map(|w| file_name(&w.remote_path)).collect();
-                    let b = ui.add(egui::Label::new(RichText::new(format!("Editing {}    ", plural(names.len(), "file"))).size(12.0).color(muted())).sense(Sense::click()));
-                    caret(ui, b.rect.right() - 5.0, b.rect.center().y, muted());
+                let editing = self.edits.iter().filter(|w| !w.quick || w.pending()).count();
+                if editing > 0 {
+                    let c = icons::icon_button(ui, Icon::Caret, false, true, "The files you're editing");
+                    let bad = self.edits.iter().any(|w| w.conflict.is_some());
+                    let b = ui.add(egui::Label::new(RichText::new(format!("Editing {}", plural(editing, "file"))).size(12.0).color(if bad { error() } else { muted() })).sense(Sense::click()));
+                    let b = b.on_hover_cursor(egui::CursorIcon::PointingHand).union(c);
                     egui::Popup::menu(&b).show(|ui| self.edits_menu(ui));
-                    b.on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
                 for w in &self.watches {
                     let state = w.status.lock().unwrap().clone();
@@ -173,7 +175,10 @@ impl CyberTuxApp {
                     let speed: f64 = active.iter().map(|t| t.speed()).sum();
                     ui.label(RichText::new(format!("{} · {}/s", plural(active.len(), "transfer"), fmt_size(speed as u64))).size(12.0).color(accent()));
                 }
-                let picked = if self.on_local() {
+                // With two panes each one tells what's selected in it.
+                let picked = if self.settings.local_pane {
+                    None
+                } else if self.on_local() {
                     self.local.summary()
                 } else if self.browsing() {
                     selection_summary(&self.selected_entries())
@@ -273,13 +278,8 @@ impl CyberTuxApp {
                         if let Some((k, shown)) = edge {
                             resized |= column_edge(ui, ("files", k), &mut saved[k], shown);
                         }
-                        let r = ui.add(egui::Label::new(RichText::new(label).strong()).sense(Sense::click()));
-                        if r.clicked() {
+                        if column_title(ui, label, c, sort, asc) {
                             sort_click = Some(c);
-                        }
-                        if sort == c {
-                            let (ar, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                            icons::paint(ui.painter(), ar, if asc { Icon::SortUp } else { Icon::SortDown }, muted());
                         }
                     });
                 };
@@ -321,7 +321,7 @@ impl CyberTuxApp {
                     }
                     row.col(|ui| {
                         shade(ui, faint);
-                        ui.label(RichText::new(e.size.map(fmt_size).unwrap_or_else(|| "--".into())).color(muted()));
+                        right(ui, |ui| ui.label(RichText::new(e.size.map(fmt_size).unwrap_or_else(|| "--".into())).color(muted())));
                     });
                     row.col(|ui| {
                         shade(ui, faint);

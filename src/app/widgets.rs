@@ -197,6 +197,19 @@ pub(super) fn fit_columns(ui: &egui::Ui, avail: f32, others: &[f32]) -> Vec<f32>
     v
 }
 
+/// The title of a column, with an arrow when the list is sorted by it. True: it was clicked.
+pub(super) fn column_title(ui: &mut egui::Ui, label: &str, c: SortCol, sort: SortCol, asc: bool) -> bool {
+    let draw = |ui: &mut egui::Ui| {
+        let r = ui.add(egui::Label::new(RichText::new(label).strong()).sense(Sense::click()));
+        if sort == c {
+            let (ar, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+            icons::paint(ui.painter(), ar, if asc { Icon::SortUp } else { Icon::SortDown }, muted());
+        }
+        r.clicked()
+    };
+    if c == SortCol::Size { right(ui, draw) } else { draw(ui) }
+}
+
 /// The line on the left of a column title, which can be dragged to change the column's width.
 /// Returns true when dragging has ended.
 pub(super) fn column_edge(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, width: &mut f32, shown: f32) -> bool {
@@ -223,6 +236,58 @@ pub(super) fn shade(ui: &egui::Ui, on: bool) {
     if on {
         ui.painter().rect_filled(ui.max_rect().expand(4.0), CornerRadius::ZERO, hover_bg());
     }
+}
+
+/// Something on the right of its column, like a size: then the digits stand below each other.
+pub(super) fn right<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.add_space(6.0);
+        add(ui)
+    })
+    .inner
+}
+
+/// The strip above one of the two panes: whose files these are. The one that's in use has a line below it.
+pub(super) fn pane_title(ui: &mut egui::Ui, icon: Icon, name: &str, about: &str, active: bool) {
+    let f = egui::Frame::new().fill(toolbar_bg()).inner_margin(egui::Margin::symmetric(8, 4));
+    let r = egui::Panel::top(ui.scope_id().with("pane title")).frame(f).show_separator_line(false).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+            icons::paint(ui.painter(), r, icon, if active { accent() } else { muted() });
+            ui.add(egui::Label::new(RichText::new(name).strong().color(if active { text() } else { muted() })).truncate());
+            ui.add(egui::Label::new(RichText::new(about).size(12.0).color(muted())).truncate());
+        });
+    });
+    let r = r.response.rect;
+    ui.painter().hline(r.x_range(), r.bottom() - 1.0, Stroke::new(if active { 2.0 } else { 1.0 }, if active { accent() } else { border() }));
+}
+
+/// The strip below one of the two panes: what's in it.
+pub(super) fn pane_count(ui: &mut egui::Ui, says: &str) {
+    let f = egui::Frame::new().fill(toolbar_bg()).inner_margin(egui::Margin::symmetric(8, 3));
+    egui::Panel::bottom(ui.scope_id().with("pane count")).frame(f).show(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(says).size(12.0).color(muted())).truncate());
+    });
+}
+
+/// "2 folders, 11 files · 24 MB", or how much of it is selected.
+pub(super) fn counted(all: impl Iterator<Item = (bool, u64, bool)>) -> String {
+    let (mut dirs, mut files, mut bytes, mut picked, mut picked_bytes, mut picked_files) = (0, 0, 0, 0, 0, 0);
+    for (dir, size, sel) in all {
+        if dir { dirs += 1 } else { files += 1 }
+        bytes += size;
+        if sel {
+            picked += 1;
+            picked_bytes += size;
+            picked_files += usize::from(!dir);
+        }
+    }
+    let size = |n: usize, b: u64| if n > 0 { format!(" · {}", fmt_size(b)) } else { String::new() };
+    if picked > 0 {
+        return format!("{picked} of {} selected{}", dirs + files, size(picked_files, picked_bytes));
+    }
+    let what: Vec<String> = [(dirs, "folder"), (files, "file")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| plural(*n, w)).collect();
+    if what.is_empty() { "Empty folder".into() } else { format!("{}{}", what.join(", "), size(files, bytes)) }
 }
 
 /// "1 file", "3 files"

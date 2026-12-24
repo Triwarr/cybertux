@@ -94,12 +94,14 @@ impl DavRemote {
         } else {
             format!("{}://{}:{}", if https { "https" } else { "http" }, host, port)
         };
+        let mut tls = crate::cert::config(bm.host.trim(), bm.pinned_cert(), rustls::DEFAULT_VERSIONS)?;
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let client = |wait: Option<u64>| {
             let mut b = Client::builder()
                 .connect_timeout(Duration::from_secs(20))
                 // Following a redirect would turn "delete this" into "delete that".
                 .redirect(reqwest::redirect::Policy::none())
-                .tls_danger_accept_invalid_certs(bm.accept_invalid_certs)
+                .tls_backend_preconfigured(tls.clone())
                 .user_agent(concat!("CyberTux/", env!("CARGO_PKG_VERSION")));
             #[cfg(target_os = "linux")]
             {
@@ -156,9 +158,12 @@ impl DavRemote {
     }
 
     fn net_err(e: reqwest::Error, what: &str) -> anyhow::Error {
+        if let Some(i) = crate::net::cert_issue(&e) {
+            return anyhow::Error::from(i).context(what.to_string());
+        }
         let msg = root_cause(&e);
         if untrusted_certificate(&e) {
-            anyhow!("{what}: the server's TLS certificate is not trusted ({msg}). If you trust this server, enable “Accept untrusted certificates” under More Options.")
+            anyhow!("{what}: the server's TLS certificate is not trusted ({msg}).")
         } else if e.is_timeout() {
             lost(format!("{what}: connection timed out"))
         } else if e.is_builder() {

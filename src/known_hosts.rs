@@ -2,7 +2,8 @@
 //! only read) and CyberTux's own file, the way `ssh` does.
 
 use anyhow::Result;
-use russh::keys::{parse_public_key_base64, Algorithm, PublicKey};
+use russh::keys::ssh_key::certificate::CertType;
+use russh::keys::{parse_public_key_base64, Algorithm, Certificate, HashAlg, PublicKey};
 use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -18,6 +19,8 @@ pub enum Verdict {
 
 struct Line {
     revoked: bool,
+    /// "@cert-authority": this key signs the keys of these servers.
+    authority: bool,
     hosts: String,
     kind: String,
     key: Option<PublicKey>,
@@ -27,13 +30,14 @@ fn parse(text: &str) -> Vec<Line> {
     let line = |l: &str| {
         let mut w = l.split_whitespace().peekable();
         let marker = w.next_if(|m| m.starts_with('@'));
-        let revoked = match marker {
-            None => false,
-            Some("@revoked") => true,
-            Some(_) => return None, // certificates aren't used
+        let (revoked, authority) = match marker {
+            None => (false, false),
+            Some("@revoked") => (true, false),
+            Some("@cert-authority") => (false, true),
+            Some(_) => return None,
         };
         let (hosts, kind, key) = (w.next()?, w.next()?, w.next()?);
-        Some(Line { revoked, hosts: hosts.into(), kind: kind.into(), key: parse_public_key_base64(key).ok() })
+        Some(Line { revoked, authority, hosts: hosts.into(), kind: kind.into(), key: parse_public_key_base64(key).ok() })
     };
     text.lines().filter(|l| !l.trim_start().starts_with('#')).filter_map(line).collect()
 }
@@ -96,7 +100,7 @@ fn read(p: PathBuf) -> Vec<Line> {
 
 fn judge(lines: &[Line], name: &str, key: &PublicKey) -> Verdict {
     let mut verdict = Verdict::Unknown;
-    for l in lines.iter().filter(|l| matches(&l.hosts, name)) {
+    for l in lines.iter().filter(|l| !l.authority && matches(&l.hosts, name)) {
         let same = l.key.as_ref().is_some_and(|k| k.key_data() == key.key_data());
         match (l.revoked, same) {
             (true, true) => return Verdict::Revoked,
@@ -117,21 +121,85 @@ pub fn check(host: &str, port: u16, key: &PublicKey) -> Verdict {
     judge(&all_lines(), &name(host, port), key)
 }
 
+/// The keys that may sign the key of this server (`@cert-authority`). As with `ssh`, a line for the
+/// name of the server is also about its other ports.
+fn authorities_in(lines: &[Line], host: &str, port: u16) -> Vec<PublicKey> {
+    let names = [name(host, port), name(host, 22)];
+    let of = |l: &&Line| names.iter().any(|n| matches(&l.hosts, n));
+    let revoked: Vec<&PublicKey> = lines.iter().filter(|l| l.revoked).filter(of).filter_map(|l| l.key.as_ref()).collect();
+    let keys = lines.iter().filter(|l| l.authority).filter(of).filter_map(|l| l.key.clone());
+    keys.filter(|k| !revoked.iter().any(|r| r.key_data() == k.key_data())).collect()
+}
+
+/// Whether to ask the server for a certificate at all.
+pub fn has_authority(host: &str, port: u16) -> bool {
+    !authorities_in(&all_lines(), host, port).is_empty()
+}
+
+/// What a certificate that the server shows is worth. None: it's signed by someone we don't
+/// know, so only the key itself counts.
+pub fn check_certificate(host: &str, port: u16, cert: &Certificate) -> Option<Result<()>> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    judge_certificate(&all_lines(), host, port, cert, now)
+}
+
+fn judge_certificate(lines: &[Line], host: &str, port: u16, cert: &Certificate, now: u64) -> Option<Result<()>> {
+    let by = authorities_in(lines, host, port).into_iter().find(|k| k.key_data() == cert.signature_key())?;
+    let bad = |why: String| Some(Err(anyhow::anyhow!("The certificate of {host} can't be trusted: {why}")));
+    if judge(lines, &name(host, port), &PublicKey::from(cert.public_key().clone())) == Verdict::Revoked {
+        return bad("its key is marked as revoked in known_hosts".into());
+    }
+    if cert.cert_type() != CertType::Host {
+        return bad("it's meant for a user, not for a server".into());
+    }
+    if !cert.critical_options().is_empty() {
+        return bad("it has conditions that CyberTux doesn't know".into());
+    }
+    if now < cert.valid_after() {
+        return bad("it isn't valid yet. Is the clock of this computer right?".into());
+    }
+    if now >= cert.valid_before() {
+        return bad("it has expired. The administrator of the server has to renew it.".into());
+    }
+    // The signature last: that's what the others hang on.
+    if cert.validate_at(now, [&by.fingerprint(HashAlg::Sha256)]).is_err() {
+        return bad("its signature isn't right".into());
+    }
+    let host_name = host.to_lowercase();
+    let names = cert.valid_principals();
+    // Without names it's for every server of this authority, says the protocol.
+    if !names.is_empty() && !names.iter().any(|n| glob(n.to_lowercase().as_bytes(), host_name.as_bytes())) {
+        return bad(format!("it's for {}, not for this name", names.join(", ")));
+    }
+    Some(Ok(()))
+}
+
 /// Ask the server for a kind of key that we know first: it can have several.
 pub fn preferred(host: &str, port: u16, all: &[Algorithm]) -> Vec<Algorithm> {
     let name = name(host, port);
-    let known: Vec<String> = all_lines().into_iter().filter(|l| !l.revoked && matches(&l.hosts, &name)).map(|l| l.kind).collect();
+    let known: Vec<String> = all_lines().into_iter().filter(|l| !l.revoked && !l.authority && matches(&l.hosts, &name)).map(|l| l.kind).collect();
     let is = |a: &Algorithm| known.iter().any(|k| *k == a.as_str() || (k == "ssh-rsa" && matches!(a, Algorithm::Rsa { .. })));
     let (mut first, rest): (Vec<_>, Vec<_>) = all.iter().cloned().partition(is);
     first.extend(rest);
     first
 }
 
+/// What's in CyberTux's own file. Only when there is no file, there's nothing in it: after any other
+/// trouble, writing it again would lose the servers that are in there.
+fn read_own(p: &std::path::Path) -> Result<String> {
+    match std::fs::read(p) {
+        // The bytes stay as they are, also in a line nobody can read.
+        Ok(b) => String::from_utf8(b).map_err(|_| anyhow::anyhow!("{} is damaged, so nothing was added to it", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow::Error::from(e).context(format!("{} can't be read, so nothing was added to it", p.display()))),
+    }
+}
+
 /// Remember a key, replacing any other for that server.
 pub fn trust(host: &str, port: u16, key: &PublicKey) -> Result<()> {
     let name = name(host, port);
-    let old = std::fs::read_to_string(own_file()).unwrap_or_default();
-    let mut text: String = old.lines().filter(|l| !parse(l).iter().any(|l| matches(&l.hosts, &name))).map(|l| format!("{l}\n")).collect();
+    let old = read_own(&own_file())?;
+    let mut text: String = old.lines().filter(|l| !parse(l).iter().any(|l| !l.authority && !l.revoked && matches(&l.hosts, &name))).map(|l| format!("{l}\n")).collect();
     let mut plain = key.clone();
     plain.set_comment("");
     text.push_str(&format!("{name} {}\n", plain.to_openssh()?.trim()));
@@ -180,5 +248,59 @@ mod tests {
         let line = format!("|1|{}|{} {A}", b64.encode(salt), b64.encode(ring::hmac::sign(&k, b"h")));
         assert_eq!(v(&line, "h", 22, A), Verdict::Known);
         assert_eq!(v(&line, "i", 22, A), Verdict::Unknown);
+    }
+
+    // Made with ssh-keygen. The private keys are gone.
+    const CA: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA3UHVq7+6EqEtf5QGBDQ5rhBLDXnPpPWrn/gJfSBX8v";
+    const GOOD: &str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIMBqKYVOP/PB/ZXT5Apbryr+5Cww4vZQD7e9EXoE4mUHAAAAIM4A3e/tlsBnsAvUGcEIb12JZyHqZTBekfgimEhTF6O0AAAAAAAAAAEAAAACAAAAAXQAAAAcAAAAD3dlYi5leGFtcGxlLmNvbQAAAAUqLmxhbgAAAAAAAAAA//////////8AAAAAAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIA3UHVq7+6EqEtf5QGBDQ5rhBLDXnPpPWrn/gJfSBX8vAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECZipM5/9U0XT4FODjhyJW3tc7cWL8iEDWarqExcQObQ5JZ3jCHTM2VKRcKnOGlLoJHleXfXpzITluMGf8083wA";
+    const OTHER: &str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIAaBB59hdlk6CsktYjpYx0lczs8jNXcBWWTFmUI4PfwyAAAAIM4A3e/tlsBnsAvUGcEIb12JZyHqZTBekfgimEhTF6O0AAAAAAAAAAEAAAACAAAAAXQAAAATAAAAD3dlYi5leGFtcGxlLmNvbQAAAAAAAAAA//////////8AAAAAAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIHazRxSQVYqrDxBmbo2mZDAcjhqW18Cd5DH1lpp1t7egAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECWxQsUZf6yAxcL31ixZxiDCMXO7zxblanJ/xBb1CF9RlZzZI5fwW//hp3mk4RRi+TS1gXJNVnPsvGkMA0NeRwK";
+    const USER: &str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIGhH0VbV9XNaMcNXl2vzMxW0kryWYBn/bAeb1NI0M014AAAAIM4A3e/tlsBnsAvUGcEIb12JZyHqZTBekfgimEhTF6O0AAAAAAAAAAEAAAABAAAAAXQAAAATAAAAD3dlYi5leGFtcGxlLmNvbQAAAAAAAAAA//////////8AAAAAAAAAggAAABVwZXJtaXQtWDExLWZvcndhcmRpbmcAAAAAAAAAF3Blcm1pdC1hZ2VudC1mb3J3YXJkaW5nAAAAAAAAABZwZXJtaXQtcG9ydC1mb3J3YXJkaW5nAAAAAAAAAApwZXJtaXQtcHR5AAAAAAAAAA5wZXJtaXQtdXNlci1yYwAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACAN1B1au/uhKhLX+UBgQ0Oa4QSw15z6T1q5/4CX0gV/LwAAAFMAAAALc3NoLWVkMjU1MTkAAABAU4di21PiDn1nLbn2pULBPxwWH4jAB6otfWNlmWGqEckWiH4m2qHC/8yOdNhpJCyY6H9Yws2b2b5bW+zI3sirAg==";
+    const OLD: &str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIBP4S0sM8DbZWJ7iC01L6fFZ0vRakOVW5SANFv3ddSmQAAAAIM4A3e/tlsBnsAvUGcEIb12JZyHqZTBekfgimEhTF6O0AAAAAAAAAAEAAAACAAAAAXQAAAATAAAAD3dlYi5leGFtcGxlLmNvbQAAAABeC9LwAAAAAF/uV/AAAAAAAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIA3UHVq7+6EqEtf5QGBDQ5rhBLDXnPpPWrn/gJfSBX8vAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECbAmfLvrfQAeWplU9P7rVIEGFduO9xIgvZDo632kVJoh5DBUb9DwlXtVrQCpulWijZG4mH1UAnpXEFZ69ms9IO";
+
+    #[test]
+    fn certificates() {
+        let cert = |s: &str| Certificate::from_openssh(s).unwrap();
+        let now = 1_800_000_000;
+        let ca = parse(&format!("@cert-authority *.example.com,*.lan {CA}"));
+        let ask = |lines: &[Line], host: &str, port: u16, c: &str| judge_certificate(lines, host, port, &cert(c), now).map(|r| r.map_err(|e| e.to_string()));
+        assert_eq!(ask(&ca, "web.example.com", 22, GOOD), Some(Ok(())));
+        assert_eq!(ask(&ca, "WEB.example.com", 2222, GOOD), Some(Ok(())));
+        assert_eq!(ask(&ca, "nas.lan", 22, GOOD), Some(Ok(())));
+        let no = |r: Option<Result<(), String>>, why: &str| assert!(matches!(&r, Some(Err(e)) if e.contains(why)), "{why}: {r:?}");
+        no(ask(&ca, "mail.example.com", 22, GOOD), "not for this name");
+        no(ask(&ca, "web.example.com", 22, USER), "meant for a user");
+        no(ask(&ca, "web.example.com", 22, OLD), "expired");
+        // Not the one we know, or not for this server: then only the key counts.
+        assert_eq!(ask(&ca, "web.example.com", 22, OTHER), None);
+        assert_eq!(ask(&ca, "web.example.org", 22, GOOD), None);
+        assert_eq!(ask(&parse(&format!("web.example.com {CA}")), "web.example.com", 22, GOOD), None);
+        // The authority isn't trusted anymore, or this one key isn't.
+        assert_eq!(ask(&parse(&format!("@cert-authority * {CA}\n@revoked * {CA}")), "web.example.com", 22, GOOD), None);
+        let key = PublicKey::from(cert(GOOD).public_key().clone()).to_openssh().unwrap();
+        no(ask(&parse(&format!("@cert-authority * {CA}\n@revoked * {key}")), "web.example.com", 22, GOOD), "revoked");
+        // Changed on the way.
+        let c = cert(GOOD);
+        let mut b = c.to_bytes().unwrap();
+        let at = b.windows(4).position(|w| w == b"*.la").unwrap();
+        b[at + 2] = b'w';
+        let forged = Certificate::from_bytes(&b).unwrap();
+        assert!(judge_certificate(&ca, "nas.lan", 22, &forged, now).unwrap().is_err());
+        assert!(judge_certificate(&ca, "web.example.com", 22, &forged, now).unwrap().unwrap_err().to_string().contains("signature"));
+        // The authority's own key isn't the key of a server.
+        assert_eq!(v(&format!("@cert-authority * {CA}"), "h", 22, CA), Verdict::Unknown);
+    }
+
+    #[test]
+    fn trouble_with_the_file_is_no_empty_file() {
+        let d = std::env::temp_dir().join(format!("cybertux-known-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(read_own(&d.join("none")).unwrap(), "");
+        std::fs::write(d.join("some"), "h ssh-ed25519 AAAA").unwrap();
+        assert_eq!(read_own(&d.join("some")).unwrap(), "h ssh-ed25519 AAAA");
+        // A folder can't be read, and bytes that aren't text would get lost.
+        assert!(read_own(&d).is_err());
+        std::fs::write(d.join("odd"), b"h\xff").unwrap();
+        assert!(read_own(&d.join("odd")).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

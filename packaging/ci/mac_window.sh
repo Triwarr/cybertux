@@ -48,12 +48,12 @@ sleep 8
 screencapture -x mac-window.png
 
 # Upload index.html, the second file on this Mac, and delete it on the server.
-click 70 222
+click 70 254
 key 'key code 126 using option down'
 wait_for "⌥↑ doesn't upload" 'cmp -s "$site/index.html" "$ftp/index.html"'
 wait_for "macOS wasn't told about the transfer" 'grep -q "busy: Transferring" "$log" && tail -5 "$log" | grep -q "busy: No"'
 sleep 2
-click 470 196
+click 470 228
 screencapture -x mac-uploaded.png
 key 'key code 51 using command down'
 sleep 1
@@ -63,7 +63,7 @@ click 656 382
 wait_for "⌘⌫ doesn't delete" '[ ! -e "$ftp/index.html" ]'
 
 # The menus: with the Control key, and in the window.
-click 70 222 control
+click 70 254 control
 screencapture -x mac-context.png
 key 'key code 53'
 sleep 0.5

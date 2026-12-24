@@ -1,0 +1,44 @@
+name: Mac with an Apple processor
+
+# The app that "Build and release" made, on an Apple processor. GitHub often has none free, so this
+# is apart: a release doesn't wait for it, and doesn't look failed because of it.
+on:
+  workflow_run:
+    workflows: ["Build and release"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test:
+    name: macOS on an Apple processor
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Self-test against local SFTP, FTP, WebDAV and S3 servers
+        run: |
+          ditto -x -k dist/CyberTux-macOS.zip dist
+          packaging/ci/mac_selftest.sh dist/CyberTux.app "$RUNNER_TEMP/srv"
+      - name: Test updating
+        run: packaging/ci/mac_update.sh dist "$RUNNER_TEMP/update"
+      - name: Test the window
+        run: packaging/ci/mac_window.sh dist/CyberTux-macOS.dmg "$RUNNER_TEMP/srv/ftp"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-macos-apple
+          path: mac-*.png
+          if-no-files-found: ignore

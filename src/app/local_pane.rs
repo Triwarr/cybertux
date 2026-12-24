@@ -104,7 +104,7 @@ impl LocalPane {
         self.rename = Some((p, is_dir, name));
     }
 
-    fn is_dir(&self, p: &Path) -> bool {
+    pub(super) fn is_dir(&self, p: &Path) -> bool {
         self.all.iter().any(|e| e.is_dir && e.path == p)
     }
 
@@ -433,6 +433,10 @@ impl CyberTuxApp {
 
     pub(super) fn local_pane(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         let hidden = self.settings.show_hidden;
+        pane_title(ui, Icon::Home, "Local", "This computer", self.local_active);
+        let sel = self.local.selected.clone();
+        let says = counted(self.local.entries(hidden).iter().map(|e| (e.is_dir, if e.is_dir { 0 } else { e.size }, sel.contains(&e.path))));
+        pane_count(ui, &says);
         egui::Panel::top("local_bar").frame(egui::Frame::new().fill(bg()).inner_margin(egui::Margin::symmetric(6, 4))).show(ui, |ui| {
             ui.horizontal(|ui| self.local_bar(ui, acts));
         });
@@ -531,12 +535,8 @@ impl CyberTuxApp {
                         if n > 0 {
                             resized |= column_edge(ui, ("local", n), &mut saved[n - 1], widths[n]);
                         }
-                        if ui.add(egui::Label::new(RichText::new(label).strong()).sense(Sense::click())).clicked() {
+                        if column_title(ui, label, c, sort, asc) {
                             sort_click = Some(c);
-                        }
-                        if sort == c {
-                            let (ar, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                            icons::paint(ui.painter(), ar, if asc { Icon::SortUp } else { Icon::SortDown }, muted());
                         }
                     });
                 }
@@ -557,7 +557,7 @@ impl CyberTuxApp {
                     });
                     row.col(|ui| {
                         shade(ui, faint);
-                        ui.label(RichText::new(if e.is_dir { "--".into() } else { fmt_size(e.size) }).color(muted()));
+                        right(ui, |ui| ui.label(RichText::new(if e.is_dir { "--".into() } else { fmt_size(e.size) }).color(muted())));
                     });
                     row.col(|ui| {
                         shade(ui, faint);
@@ -721,6 +721,9 @@ impl CyberTuxApp {
             if let ([one], true) = (&sel[..], key(i, Key::F2)) {
                 acts.push(Action::LocalRename(one.clone()));
             }
+            if let ([one], true) = (&sel[..], self.keys.space(i)) {
+                acts.push(Action::LocalQuickView(one.clone()));
+            }
             if let ([one], true) = (&sel[..], key(i, Key::Enter)) {
                 let is_dir = entries.iter().any(|e| e.path == *one && e.is_dir);
                 acts.push(if is_dir { Action::LocalGo(one.clone()) } else { Action::LocalOpen(one.clone()) });
@@ -815,6 +818,11 @@ impl CyberTuxApp {
         if let [one] = sel {
             if ui.button("Open").clicked() {
                 acts.push(if self.local.is_dir(one) { Action::LocalGo(one.clone()) } else { Action::LocalOpen(one.clone()) });
+            }
+        }
+        if let [one] = sel {
+            if !self.local.is_dir(one) && ui.add(egui::Button::new("Quick View").shortcut_text("Space")).clicked() {
+                acts.push(Action::LocalQuickView(one.clone()));
             }
         }
         if !sel.is_empty() {

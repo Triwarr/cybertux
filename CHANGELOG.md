@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.10.0 (24 December 2026)
+
+**Your work is safer**
+- **Editing never overwrites someone else's change.** Before CyberTux uploads a file you edited, it
+  checks whether the one on the server is still the version you opened, also when the upload has to be
+  tried again. If it isn't, you choose: **Compare** both versions line by line, **Overwrite**, **Save as
+  Copy** or **Reload**.
+- **Edited files survive a crash.** The next time you start CyberTux, it offers to resume editing,
+  upload your changes, or discard them.
+- **Certificates that nobody vouches for** (FTPS and WebDAV) are shown to you once, with their SHA-256
+  fingerprint. CyberTux remembers the one you trust and warns you when it changes. This replaces the
+  old setting “Accept untrusted certificates”, so a server that used it asks you once.
+- **SSH certificate authorities**: `@cert-authority` lines in `known_hosts` are used, so servers with a
+  signed host key are trusted without a question.
+- Bookmarks, settings and trusted servers can't get lost anymore by a power cut or a disk error while
+  they're saved.
+
+**Quick View** (Space)
+- Look at a text file or picture without opening another program, on the server or on your computer.
+  Text can be changed right there: Ctrl+S saves it, on the server too.
+
+**Synchronize by itself**
+- **Repeat**: every 15 minutes, hour, day or week. CyberTux shows you the changes first, or makes them
+  by itself. When much would be deleted, it always asks. **Window → Scheduled Synchronizations** lists
+  them all, with a preview that changes nothing. In a terminal, `cybertux --sync` does what's due.
+- **A trash folder on the server** for files that a synchronization deletes.
+
+**Easier on the eyes**
+- Each of the two panes says whose files it shows, and has its own count.
+- Sizes stand on the right of their column, so they're easy to compare.
+- The Quick Connect field shows what to type.
+
+**Under the hood**
+- Updates can be signed. CyberTux then refuses any update without the right signature.
+
 ## 0.9.0 (24 December 2026)
 
 **Welcome to the Future** (View → Welcome to the Future)

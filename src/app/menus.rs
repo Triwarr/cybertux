@@ -70,6 +70,11 @@ impl CyberTuxApp {
                     acts.push(Action::Duplicate(sel.to_vec()));
                 }
                 ui.separator();
+                let look = one_file.clone().filter(|p| local && !self.local.is_dir(p));
+                if item(ui, file.is_some() || look.is_some(), "Quick View", "Space") {
+                    acts.extend(file.clone().map(Action::QuickView));
+                    acts.extend(look.map(Action::LocalQuickView));
+                }
                 if item(ui, file.is_some(), &self.edit_label(), "") {
                     acts.extend(file.clone().map(Action::Edit));
                 }
@@ -271,6 +276,9 @@ impl CyberTuxApp {
                 if item(ui, true, "Transfers", "Ctrl+T") {
                     acts.push(Action::ShowTransfers);
                 }
+                if item(ui, true, "Scheduled Synchronizations", "") {
+                    acts.push(Action::Schedules);
+                }
             });
             ui.menu_button("Help", |ui| {
                 if item(ui, true, "CyberTux Help", "") {
@@ -326,18 +334,17 @@ impl CyberTuxApp {
             ui.add_space(6.0);
             // Quick Connect: editable field + dropdown of bookmarks and history.
             ui.vertical(|ui| {
-                ui.add_space(6.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let narrow = ui.ctx().content_rect().width() < 960.0;
-                    let r = ui.add(TextEdit::singleline(&mut self.quick).hint_text("Quick Connect").desired_width(if narrow { 110.0 } else { 190.0 }));
+                    let r = ui.add(TextEdit::singleline(&mut self.quick).hint_text("sftp://user@host").desired_width(if narrow { 120.0 } else { 200.0 })).on_hover_text("Quick Connect: type a server and press Enter");
                     if r.lost_focus() && ui.input(|i| key(i, Key::Enter)) {
                         acts.push(Action::QuickConnect(self.quick.clone()));
                     }
                     let b = icons::icon_button(ui, Icon::Caret, false, true, "Bookmarks and history");
                     egui::Popup::menu(&b).show(|ui| self.quick_menu(ui, acts));
                 });
-                ui.label(RichText::new("Quick Connect").size(11.0).color(muted()));
             });
             ui.add_space(6.0);
             let action = tool_button(ui, Icon::Gear, "Action ▾", browsing || local);
@@ -437,6 +444,9 @@ impl CyberTuxApp {
         let folder = one.clone().filter(|e| e.is_dir);
         let Some(s) = &self.session else { return };
         let perms = s.remote.supports_permissions();
+        if ui.add_enabled(file.is_some(), egui::Button::new("Quick View").shortcut_text("Space")).on_hover_text("Look at text and pictures, and change text").clicked() {
+            acts.extend(file.clone().map(Action::QuickView));
+        }
         if ui.add_enabled(file.is_some(), egui::Button::new(self.edit_label())).clicked() {
             acts.extend(file.clone().map(Action::Edit));
         }

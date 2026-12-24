@@ -2,6 +2,8 @@
 //! an editor, and uploaded again whenever it's saved.
 
 use super::*;
+use crate::remote::Version;
+use crate::upload::Base;
 use std::path::Path;
 
 /// A file from the server that's open in an editor.
@@ -13,13 +15,42 @@ pub(super) struct EditWatch {
     pub mtime: Option<SystemTime>,
     /// The last upload.
     pub upload: Option<Arc<Transfer>>,
+    /// The version on the server that the copy was made from. Only that one is replaced.
+    pub base: Arc<Base>,
+    /// Somebody else changed it there: the user has to choose.
+    pub conflict: Option<edit_conflict::Conflict>,
+    /// It's open in CyberTux's own viewer. When that's closed, it's over.
+    pub quick: bool,
 }
 
 impl EditWatch {
     /// The copy on this computer has changes that aren't on the server.
     pub fn pending(&self) -> bool {
-        self.upload.as_ref().is_some_and(|t| t.status() != Status::Done)
+        self.conflict.is_some() || self.upload.as_ref().is_some_and(|t| t.status() != Status::Done)
     }
+}
+
+/// What happens with a file from the server when it's here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum For {
+    /// Open it in an editor.
+    Edit,
+    /// Show it in CyberTux.
+    Look,
+    /// Replace the copy that's being edited.
+    Reload,
+    /// Put it next to that copy.
+    Compare,
+}
+
+/// A file from the server, on its way or here.
+pub(super) struct Fetch {
+    pub remote: SharedRemote,
+    pub entry: RemoteEntry,
+    pub local: PathBuf,
+    /// The version it is.
+    pub base: Version,
+    pub to: For,
 }
 
 /// Copies left by a program that crashed are kept this long: they can have changes that
@@ -27,7 +58,7 @@ impl EditWatch {
 const KEEP_DAYS: u64 = 14;
 
 /// Where the copies are while they're being edited.
-fn copies_dir() -> PathBuf {
+pub(super) fn copies_dir() -> PathBuf {
     store::cache_dir().join("edit")
 }
 
@@ -51,7 +82,8 @@ pub(super) fn clean_old_copies() {
     let all = [copies_dir(), crate::copy::copies_dir(), super::future::kept_dir(), super::out::dragged_dir()];
     for dir in all.iter().flat_map(std::fs::read_dir).flatten().flatten().map(|e| e.path()) {
         let files = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path());
-        let youngest = files.chain([dir.clone()]).map(|p| age(&p)).min().unwrap_or_default();
+        // A note goes together with the folder it's about.
+        let youngest = files.chain([dir.clone(), dir.with_extension("")]).filter(|p| p.exists()).map(|p| age(&p)).min().unwrap_or_default();
         if youngest > Duration::from_secs(KEEP_DAYS * 86_400) {
             let _ = std::fs::remove_dir_all(&dir).or_else(|_| std::fs::remove_file(&dir));
         }
@@ -65,41 +97,95 @@ impl CyberTuxApp {
         // It's open already: a second copy would only overwrite the first one's changes.
         self.poll_edits(true);
         if let Some(i) = self.edits.iter().position(|w| w.remote_path == e.path && Arc::ptr_eq(&w.remote, &remote) && w.local.is_file()) {
-            let w = &self.edits[i];
+            let w = &mut self.edits[i];
             let same = std::fs::metadata(&w.local).ok().map(|m| m.len()) == e.size;
             if same || w.pending() {
+                w.quick = false;
                 let (p, editor, send) = (w.local.clone(), self.settings.editor.clone(), self.send());
                 std::thread::spawn(move || edit_file(&p, &editor).map_err(|e| send(Event::Tell(e, true))));
                 self.status = format!("{} is open already", e.name);
                 return;
             }
             // Somebody else changed it on the server: get that one.
-            self.edits.remove(i);
+            self.forget_edit(i);
         }
+        self.status = format!("Opening {}…", e.name);
+        self.fetch_copy(remote, e, For::Edit);
+    }
+
+    /// Get a file into a new folder of its own.
+    pub(super) fn fetch_copy(&mut self, remote: SharedRemote, e: RemoteEntry, to: For) -> Option<PathBuf> {
         let dir = match new_copy_dir() {
             Ok(d) => d,
             Err(e) => {
                 self.error = Some((format!("Cannot make a temporary folder: {e}"), false));
-                return;
+                return None;
             }
         };
         let local = dir.join(local_name(&e.name));
-        self.edit_copies.push(dir.clone());
+        self.edit_copies.push(dir);
+        self.fetch(remote, e, local.clone(), to);
+        Some(local)
+    }
+
+    /// First ask which version it is, then get it. Should it change in between, then that's
+    /// noticed when it's uploaded again.
+    pub(super) fn fetch(&self, remote: SharedRemote, entry: RemoteEntry, local: PathBuf, to: For) {
+        let send = self.send();
+        self.rt.spawn(async move {
+            let base = match remote.fresh(false).await {
+                Ok(r) => r.version(&entry.path).await.ok().flatten(),
+                Err(_) => None,
+            };
+            let base = base.unwrap_or_else(|| Version::of(&entry));
+            send(Event::FetchEdit(Fetch { remote, entry, local, base, to }));
+        });
+    }
+
+    pub(super) fn fetch_now(&mut self, f: Fetch) {
         let send = self.send();
         let editor = self.settings.editor.trim().to_string();
-        let (copy, path, r) = (local.clone(), e.path.clone(), remote.clone());
+        let (remote, e, local) = (f.remote.clone(), f.entry.clone(), f.local.clone());
+        let known = RemoteEntry { size: f.base.size.or(e.size), modified: f.base.modified.or(e.modified), prec: f.base.prec.max(1), ..e.clone() };
         let on_done: Box<dyn FnOnce() + Send> = Box::new(move || {
             // Noted before the editor opens, so even a very quick save is seen.
-            let mtime = std::fs::metadata(&copy).and_then(|m| m.modified()).ok();
-            match edit_file(&copy, &editor) {
-                Ok(()) => send(Event::EditReady { local: copy, path, remote: r, mtime }),
+            let mtime = std::fs::metadata(&f.local).and_then(|m| m.modified()).ok();
+            let opened = if f.to == For::Edit { edit_file(&f.local, &editor) } else { Ok(()) };
+            match opened {
+                Ok(()) => send(Event::EditReady(f, mtime)),
                 Err(e) => send(Event::Tell(e, true)),
             }
         });
-        self.status = format!("Opening {}…", e.name);
-        let job = Job::Download { remote: e.path.clone(), is_dir: false, local_dir: dir, exact: Some(local), known: Some(e), numbered: false };
+        let job = Job::Download { remote: e.path.clone(), is_dir: false, local_dir: local.parent().map(Path::to_path_buf).unwrap_or_default(), exact: Some(local), known: Some(known), numbered: false };
         let req = self.request(remote, job);
-        self.queue.push(&self.rt, Request { on_done: Some(on_done), overwrite: OverwriteMode::Overwrite, ..req });
+        self.queue.push(&self.rt, Request { on_done: Some(on_done), overwrite: OverwriteMode::Overwrite, start_over: true, ..req });
+    }
+
+    /// The file is here.
+    pub(super) fn edit_ready(&mut self, f: Fetch, mtime: Option<SystemTime>) {
+        match f.to {
+            For::Edit | For::Look => {
+                if f.to == For::Edit {
+                    self.status = format!("Editing {} – changes upload automatically when you save", f.entry.name);
+                }
+                let w = EditWatch { local: f.local.clone(), remote_path: f.entry.path, remote: f.remote, mtime, upload: None, base: Base::new(Some(f.base)), conflict: None, quick: f.to == For::Look };
+                self.note_edit(&w);
+                self.edits.push(w);
+                if f.to == For::Look {
+                    self.look_loaded(&f.local);
+                }
+            }
+            For::Reload => {
+                if let Some(w) = self.edits.iter_mut().find(|w| w.local == f.local) {
+                    w.base.set(Some(f.base));
+                    (w.mtime, w.upload, w.conflict) = (mtime, None, None);
+                    self.status = format!("{} is as on the server again", f.entry.name);
+                }
+                self.renote_edit(&f.local);
+                self.look_loaded(&f.local);
+            }
+            For::Compare => self.compare_ready(&f),
+        }
     }
 
     /// Upload files that were saved in an editor.
@@ -111,19 +197,53 @@ impl CyberTuxApp {
         for i in 0..self.edits.len() {
             let w = &self.edits[i];
             let m = std::fs::metadata(&w.local).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
-            if m.is_none() || m == w.mtime {
+            // While the user has to choose, nothing goes to the server.
+            if m.is_none() || m == w.mtime || w.conflict.is_some() {
                 continue;
             }
-            self.status = format!("Uploading changes to {}", file_name(&w.remote_path));
-            let job = Job::Upload { local: w.local.clone(), remote_dir: parent_path(&w.remote_path), exact: Some(w.remote_path.clone()), numbered: false };
-            let req = self.request(w.remote.clone(), job);
-            // One that's still waiting to upload an older version isn't needed anymore.
-            if let Some(t) = w.upload.as_ref().filter(|t| t.status() == Status::Queued) {
-                t.stop();
+            self.send_edit(i);
+        }
+        // What was shown in CyberTux and is closed again.
+        while let Some(i) = self.edits.iter().position(|w| w.quick && !w.pending() && !self.is_shown(&w.local)) {
+            self.forget_edit(i);
+        }
+    }
+
+    /// Upload the copy, if the file on the server is still the one it was made from.
+    pub(super) fn send_edit(&mut self, i: usize) {
+        let w = &self.edits[i];
+        let m = std::fs::metadata(&w.local).and_then(|m| m.modified()).ok();
+        self.status = format!("Uploading changes to {}", file_name(&w.remote_path));
+        let job = Job::Upload { local: w.local.clone(), remote_dir: parent_path(&w.remote_path), exact: Some(w.remote_path.clone()), numbered: false };
+        let req = self.request(w.remote.clone(), job);
+        // One that's still waiting to upload an older version isn't needed anymore.
+        if let Some(t) = w.upload.as_ref().filter(|t| t.status() == Status::Queued) {
+            t.stop();
+        }
+        let t = self.queue.push(&self.rt, Request { overwrite: OverwriteMode::Overwrite, base: Some(w.base.clone()), ..req });
+        let w = &mut self.edits[i];
+        (w.mtime, w.upload) = (m, Some(t));
+    }
+
+    /// An upload of a file that's being edited has ended.
+    pub(super) fn edit_sent(&mut self, t: &Arc<Transfer>) {
+        let Some(base) = &t.base else { return };
+        let Some(w) = self.edits.iter_mut().find(|w| Arc::ptr_eq(&w.base, base)) else { return };
+        // Only the last one counts.
+        if w.upload.as_ref().is_some_and(|u| u.id != t.id) {
+            return;
+        }
+        if let Some(c) = t.changed_there() {
+            w.conflict = Some(edit_conflict::Conflict::new(c.now));
+            let hidden = self.ctx.input(|i| i.viewport().minimized) == Some(true);
+            if hidden {
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
             }
-            let t = self.queue.push(&self.rt, Request { overwrite: OverwriteMode::Overwrite, ..req });
-            let w = &mut self.edits[i];
-            (w.mtime, w.upload) = (m, Some(t));
+            return;
+        }
+        let local = w.local.clone();
+        if t.status() == Status::Done {
+            self.renote_edit(&local);
         }
     }
 
@@ -141,7 +261,16 @@ impl CyberTuxApp {
         ui.label(RichText::new("These are uploaded whenever you save them.").small().color(muted()));
         ui.separator();
         let mut stop = None;
+        let mut decide = None;
         for w in &self.edits {
+            if w.conflict.is_some() {
+                let b = ui.button(RichText::new(format!("{}: changed on the server…", file_name(&w.remote_path))).color(error()));
+                if b.on_hover_text("Your changes aren't uploaded until you choose").clicked() {
+                    decide = Some(w.local.clone());
+                    ui.close();
+                }
+                continue;
+            }
             ui.menu_button(file_name(&w.remote_path), |ui| {
                 ui.label(RichText::new(&w.remote_path).small().color(muted()));
                 if ui.button("Open Again").clicked() {
@@ -152,6 +281,9 @@ impl CyberTuxApp {
                     stop = Some(w.local.clone());
                 }
             });
+        }
+        if let Some(c) = decide.and_then(|p| self.edits.iter_mut().find(|w| w.local == p)).and_then(|w| w.conflict.as_mut()) {
+            c.later = false;
         }
         self.pending_actions.extend(stop.map(Action::StopEdit));
         if self.edits.len() > 1 {
@@ -165,27 +297,42 @@ impl CyberTuxApp {
     /// Forget about a file. Its copy goes when everything in it is on the server.
     pub(super) fn stop_edit(&mut self, i: usize) {
         self.poll_edits(true);
+        let Some(w) = self.edits.get(i) else { return };
+        let name = file_name(&w.remote_path);
         let w = self.edits.remove(i);
+        edit_saved::forget(&w.local);
         if w.pending() {
             // It may still be open: what was changed is the user's now.
             self.edit_copies.retain(|d| Some(d.as_path()) != w.local.parent());
         }
-        self.say(format!("Changes to {} are no longer uploaded", file_name(&w.remote_path)));
+        self.say(format!("Changes to {name} are no longer uploaded"));
+    }
+
+    /// Everything in it is on the server, and nobody has it open.
+    fn forget_edit(&mut self, i: usize) {
+        let w = self.edits.remove(i);
+        edit_saved::forget(&w.local);
+        if let Some(d) = w.local.parent().filter(|d| d.starts_with(copies_dir())) {
+            let _ = std::fs::remove_dir_all(d);
+            self.edit_copies.retain(|c| c != d);
+        }
     }
 
     /// Stop uploading files that are saved in an editor.
     pub(super) fn stop_editing(&mut self) {
         // What the user still has open is theirs now: don't delete it.
-        let kept: Vec<PathBuf> = self.edits.drain(..).filter_map(|w| w.local.parent().map(Path::to_path_buf)).collect();
-        self.edit_copies.retain(|d| !kept.contains(d));
+        let kept: Vec<PathBuf> = self.edits.drain(..).map(|w| w.local).collect();
+        kept.iter().for_each(|p| edit_saved::forget(p));
+        self.edit_copies.retain(|d| !kept.iter().any(|k| k.parent() == Some(d)));
     }
 
     /// When the program ends: delete the copies, except those with changes that never reached
-    /// the server.
+    /// the server. Those are offered the next time.
     pub(super) fn delete_copies(&mut self) {
         let keep: Vec<&Path> = self.edits.iter().filter(|w| w.pending()).filter_map(|w| w.local.parent()).collect();
         for d in self.edit_copies.iter().filter(|d| !keep.contains(&d.as_path())) {
             let _ = std::fs::remove_dir_all(d);
+            let _ = std::fs::remove_file(d.with_extension("json"));
         }
         let _ = std::fs::remove_dir(copies_dir()); // only when it's empty
         for t in &self.future.told {
@@ -225,7 +372,7 @@ const SCRIPTS: [&str; 22] = [
 ];
 
 /// Does this look like text? Then it belongs in a text editor.
-fn is_text(p: &Path) -> bool {
+pub(super) fn is_text(p: &Path) -> bool {
     use std::io::Read;
     let mut b = Vec::new();
     if std::fs::File::open(p).and_then(|f| f.take(8192).read_to_end(&mut b)).is_err() {

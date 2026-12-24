@@ -116,9 +116,9 @@ impl CyberTuxApp {
                 self.save_settings();
                 self.use_settings();
             }
-            if !self.edits.is_empty() {
+            if self.edits.iter().any(|w| !w.quick) {
                 ui.separator();
-                let names: Vec<String> = self.edits.iter().map(|w| file_name(&w.remote_path)).collect();
+                let names: Vec<String> = self.edits.iter().filter(|w| !w.quick).map(|w| file_name(&w.remote_path)).collect();
                 ui.label(format!("Watching {}", plural(names.len(), "edited file"))).on_hover_text(names.join("\n"));
                 if ui.button("Stop watching").on_hover_text("Changes that you save from now on aren't uploaded").clicked() {
                     self.stop_editing();
@@ -231,7 +231,7 @@ impl CyberTuxApp {
         self.selected_transfers.remove(&id);
         let req = self.request(t.remote.clone(), t.job.clone());
         let done = if start_over { Default::default() } else { t.done() };
-        let req = Request { done, start_over, partials: t.partials(), overwrite: t.overwrite, answers: t.answers.clone(), keep_dates: t.keep_dates, ..req };
+        let req = Request { done, start_over, partials: t.partials(), overwrite: t.overwrite, answers: t.answers.clone(), keep_dates: t.keep_dates, base: t.base.clone(), ..req };
         // A file that was being opened still opens when the download completes.
         let new = self.queue.push(&self.rt, Request { on_done: t.take_on_done(), ..req });
         // Changes to a file that's being edited count as uploaded when this one is done.

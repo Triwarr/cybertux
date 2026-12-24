@@ -1,6 +1,7 @@
 //! File → Synchronize…: choose folders and direction, review the changes, carry them out.
 
 use super::*;
+use crate::schedule::{Every, Schedule};
 use crate::store::SyncPair;
 use crate::sync::{Act, Direction, Filter, LocalScan, Plan, Roots, WatchSetup};
 
@@ -17,8 +18,17 @@ pub(super) struct SyncDialog {
     direction: Direction,
     delete: bool,
     skip: String,
+    /// What's deleted on the server goes to a folder there.
+    trash: bool,
     /// Afterwards, keep uploading changes as they're made.
     keep: bool,
+    /// Again at these times.
+    every: Option<Every>,
+    /// Show the changes first, each time.
+    ask: bool,
+    /// The changes are for this schedule.
+    schedule: Option<Uuid>,
+    server_bm: Bookmark,
     stage: Stage,
     error: Option<String>,
 }
@@ -111,8 +121,13 @@ impl CyberTuxApp {
             remote_dir,
             direction: earlier.as_ref().map(|p| p.direction).unwrap_or_default(),
             delete: earlier.as_ref().is_some_and(|p| p.delete),
+            trash: earlier.as_ref().is_none_or(|p| p.trash || !p.delete),
             skip: earlier.map(|p| p.skip).unwrap_or_default(),
             keep: false,
+            every: None,
+            ask: true,
+            schedule: None,
+            server_bm: s.bm.clone(),
             stage: Stage::Setup,
             error: None,
         });
@@ -139,6 +154,7 @@ impl CyberTuxApp {
             direction: d.direction,
             delete: d.delete,
             skip: d.skip.clone(),
+            trash: d.trash,
         };
         let roots = Roots { local, remote: d.remote_dir.clone() };
         let (remote, direction, delete, filter) = (d.remote.clone(), d.direction, d.delete, Filter::new(&d.skip));
@@ -179,19 +195,73 @@ impl CyberTuxApp {
         let Review { local, plan, scan } = *r;
         let items: Vec<sync::Item> = plan.items.into_iter().filter(|i| i.on).collect();
         let roots = Roots { local, remote: d.remote_dir.clone() };
-        if d.keep && d.direction == Direction::Upload {
-            self.start_watch(d.remote.clone(), WatchSetup { roots, filter: Filter::new(&d.skip), delete: d.delete, scan, first: items });
+        if let (Some(every), None) = (d.every, d.schedule) {
+            // An earlier one for the same folders is replaced.
+            let same = |s: &Schedule| s.server.id == d.server_bm.id && s.remote == roots.remote && s.local == roots.local;
+            let id = crate::schedule::load().iter().find(|s| same(s)).map_or_else(Uuid::new_v4, |s| s.id);
+            self.save_schedule(Schedule {
+                id,
+                server: d.server_bm.clone(),
+                local: roots.local.clone(),
+                remote: roots.remote.clone(),
+                direction: d.direction,
+                delete: d.delete && d.direction != Direction::Mirror,
+                trash: d.trash,
+                skip: d.skip.clone(),
+                every,
+                ask: d.ask,
+                on: true,
+                last: chrono::Local::now().timestamp(),
+                said: String::new(),
+                failed: false,
+            });
+            d.schedule = Some(id);
+        }
+        let trash = (d.delete && d.trash && d.direction == Direction::Upload).then(|| sync::trash_place(&d.remote_dir, d.server_bm.protocol.is_cloud()));
+        if d.keep && d.every.is_none() && d.direction == Direction::Upload {
+            self.start_watch(d.remote.clone(), WatchSetup { roots, filter: Filter::new(&d.skip), delete: d.delete, scan, first: items }, trash.is_some());
             self.transfers_open |= self.settings.open_transfers;
             return;
         }
         if items.is_empty() {
+            self.hang_up(&d.remote);
             return;
         }
-        let job = Job::Sync(Arc::new(SyncJob { local: roots.local, remote: roots.remote, items, remote_dirs: plan.remote_dirs, watch: None }));
-        self.queue_job(d.remote.clone(), job, None);
+        let n = items.len();
+        let job = Job::Sync(Arc::new(SyncJob { local: roots.local, remote: roots.remote, items, remote_dirs: plan.remote_dirs, watch: None, trash }));
+        let req = self.request(d.remote.clone(), job);
+        let t = self.queue.push(&self.rt, req);
+        self.transfers_open |= self.settings.open_transfers;
+        if let Some(id) = d.schedule {
+            self.schedule_started(id, t.id, n);
+        }
     }
 
-    fn start_watch(&mut self, remote: SharedRemote, setup: WatchSetup) {
+    /// What a scheduled synchronization has found.
+    pub(super) fn show_schedule(&mut self, remote: SharedRemote, plan: Plan, scan: LocalScan, s: &Schedule) {
+        let id = self.new_id();
+        self.sync_dlg = Some(SyncDialog {
+            id,
+            key: id,
+            remote,
+            server: s.server.display_name(),
+            local: s.local.to_string_lossy().into_owned(),
+            remote_dir: s.remote.clone(),
+            direction: s.direction,
+            delete: s.delete,
+            skip: s.skip.clone(),
+            trash: s.trash,
+            keep: false,
+            every: Some(s.every),
+            ask: s.ask,
+            schedule: Some(s.id),
+            server_bm: s.server.clone(),
+            stage: Stage::Review(Box::new(Review { local: s.local.clone(), plan, scan })),
+            error: None,
+        });
+    }
+
+    fn start_watch(&mut self, remote: SharedRemote, setup: WatchSetup, trash: bool) {
         // One watcher per pair of folders.
         let (local, remote_dir) = (setup.roots.local.clone(), setup.roots.remote.clone());
         let server = remote.server_id();
@@ -202,7 +272,7 @@ impl CyberTuxApp {
         let (stop, status) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::Mutex::new("Starting…".to_string())));
         let ask: Arc<std::sync::Mutex<sync::Ask>> = Default::default();
         self.status = format!("Keeping {remote_dir} up to date with {}", local.display());
-        self.watches.push(sync::Watch { id, local, remote_dir, remote, stop: stop.clone(), status: status.clone(), ask: ask.clone() });
+        self.watches.push(sync::Watch { id, local, remote_dir, remote, stop: stop.clone(), status: status.clone(), ask: ask.clone(), trash });
         let send = self.send();
         self.rt.spawn(sync::watch(setup, stop, status, ask, move |items| {
             let (reply, answer) = tokio::sync::oneshot::channel();
@@ -227,7 +297,7 @@ impl CyberTuxApp {
         let old: HashSet<u64> = mine.iter().filter(|m| !m.1).chain(mine.iter().filter(|m| m.1).take(done.saturating_sub(10))).map(|m| m.0).collect();
         self.queue.items.retain(|t| !old.contains(&t.id));
 
-        let job = Job::Sync(Arc::new(SyncJob { local: w.local.clone(), remote: w.remote_dir.clone(), items, remote_dirs: HashSet::new(), watch: Some(id) }));
+        let job = Job::Sync(Arc::new(SyncJob { local: w.local.clone(), remote: w.remote_dir.clone(), items, remote_dirs: HashSet::new(), watch: Some(id), trash: w.trash.then(|| sync::trash_place(&w.remote_dir, matches!(*w.remote, Remote::Cloud(_)))) }));
         let req = self.request(w.remote.clone(), job);
         let tell = req.notify.clone();
         let reply = std::sync::Mutex::new(Some(reply));
@@ -286,7 +356,10 @@ impl CyberTuxApp {
         } else if did.start {
             self.start_sync();
         } else if did.close || !open || press.esc && !press.typing {
-            self.sync_dlg = None;
+            // One that a schedule made for itself isn't needed anymore.
+            if let Some(d) = self.sync_dlg.take().filter(|d| self.tab_with(&d.remote).is_none()) {
+                self.hang_up(&d.remote);
+            }
         }
     }
 }
@@ -343,10 +416,32 @@ fn setup_ui(ui: &mut egui::Ui, d: &mut SyncDialog, send: &(impl Fn(Event) + Send
         if d.direction != Direction::Mirror {
             ui.label("");
             let side = if d.direction == Direction::Upload { "on the server that aren't on this computer" } else { "on this computer that aren't on the server (they go to the trash)" };
-            ui.checkbox(&mut d.delete, format!("Delete files {side}"));
+            ui.vertical(|ui| {
+                ui.checkbox(&mut d.delete, format!("Delete files {side}"));
+                if d.delete && d.direction == Direction::Upload {
+                    ui.indent("sync_trash", |ui| {
+                        ui.checkbox(&mut d.trash, "Keep them in a trash folder on the server").on_hover_text(format!("They're moved to {}, with the date. CyberTux never empties it: that's up to you.", parent_path(&sync::trash_place(&d.remote_dir, d.server_bm.protocol.is_cloud()))));
+                    });
+                }
+            });
             ui.end_row();
         }
-        if d.direction == Direction::Upload {
+        ui.label("Repeat");
+        schedule_ui::repeat_ui(ui, &mut d.every);
+        ui.end_row();
+        if d.every.is_some() {
+            ui.label("");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut d.ask, "Show me the changes first, each time");
+                let mut hint = if d.ask { "Nothing is changed until you've looked.".to_string() } else { "Changes are made by themselves. Only when much would be deleted, CyberTux still asks.".into() };
+                if CyberTuxApp::needs_prompt(&d.server_bm) && !d.server_bm.save_secret {
+                    hint.push_str(" The password of this server isn't saved, so this only works after you've connected to it.");
+                }
+                ui.label(RichText::new(hint).small().color(muted()));
+            });
+            ui.end_row();
+        }
+        if d.direction == Direction::Upload && d.every.is_none() {
             ui.label("");
             ui.checkbox(&mut d.keep, "Then keep the server up to date")
                 .on_hover_text("Watches the local folder and uploads every change right away, until you stop it or quit.");
@@ -370,21 +465,28 @@ fn review_ui(ui: &mut egui::Ui, d: &mut SyncDialog, did: &mut Did) {
     let Stage::Review(review) = &mut d.stage else { return };
     let Review { local, plan, .. } = &mut **review;
     let t = totals(plan);
-    let keep = d.keep && d.direction == Direction::Upload;
+    let new = d.every.is_some() && d.schedule.is_none();
+    let keep = d.keep && !new && d.direction == Direction::Upload;
     egui::Panel::bottom("sync_buttons").show_separator_line(false).frame(egui::Frame::new().inner_margin(egui::Margin { top: 8, ..Default::default() })).show(ui, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (label, enabled) = match (keep, plan.items.is_empty()) {
+                _ if new => (if t.ticked > 0 { "  Synchronize and Repeat  " } else { "  Save Schedule  " }, true),
                 (true, true) => ("  Keep Up to Date  ", true),
                 (true, false) => ("  Synchronize and Keep Up to Date  ", true),
                 (false, _) => ("  Synchronize  ", t.ticked > 0),
             };
             // Say it on the button when files will be deleted.
             let gone = t.delete_here + t.delete_there;
-            let (label, fill) = if gone > 0 { (format!("{} and Delete {gone}  ", label.trim_end()), danger_fill()) } else { (label.to_string(), accent_fill()) };
-            if (keep || !plan.items.is_empty()) && ui.add_enabled(enabled, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill)).clicked() {
+            let trashed = t.delete_here == 0 && d.trash;
+            let (label, fill) = match gone {
+                0 => (label.to_string(), accent_fill()),
+                _ if trashed => (format!("{}, {gone} to the Trash  ", label.trim_end()), danger_fill()),
+                _ => (format!("{} and Delete {gone}  ", label.trim_end()), danger_fill()),
+            };
+            if (keep || new || !plan.items.is_empty()) && ui.add_enabled(enabled, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill)).clicked() {
                 did.start = true;
             }
-            did.back = ui.button("  Back  ").clicked();
+            did.back = d.schedule.is_none() && ui.button("  Back  ").clicked();
             did.close = ui.button(if plan.items.is_empty() { "  Close  " } else { "  Cancel  " }).clicked();
         });
     });
@@ -405,11 +507,11 @@ fn review_ui(ui: &mut egui::Ui, d: &mut SyncDialog, did: &mut Did) {
             }
             ui.add(egui::Label::new(RichText::new(format!("{} ({})", d.remote_dir, d.server)).strong()).truncate());
         });
-        plan_ui(ui, plan, &t);
+        plan_ui(ui, plan, &t, d.trash);
     });
 }
 
-fn plan_ui(ui: &mut egui::Ui, plan: &mut Plan, t: &Totals) {
+fn plan_ui(ui: &mut egui::Ui, plan: &mut Plan, t: &Totals, trash: bool) {
     let count = |n: usize| plural(n, "item");
     if plan.items.is_empty() {
         ui.add_space(10.0);
@@ -425,7 +527,7 @@ fn plan_ui(ui: &mut egui::Ui, plan: &mut Plan, t: &Totals) {
                 parts.push((format!("Download {} ({})", count(t.down.0), fmt_size(t.down.1)), text()));
             }
             if t.delete_there > 0 {
-                parts.push((format!("Delete {} on the server", count(t.delete_there)), error()));
+                parts.push(if trash { (format!("Move {} to the trash folder on the server", count(t.delete_there)), error()) } else { (format!("Delete {} on the server", count(t.delete_there)), error()) });
             }
             if t.delete_here > 0 {
                 parts.push((format!("Delete {} on this computer", count(t.delete_here)), error()));
@@ -494,7 +596,7 @@ fn plan_ui(ui: &mut egui::Ui, plan: &mut Plan, t: &Totals) {
                     let (icon, col, tip) = match i.act {
                         Act::Upload | Act::MkdirRemote => (Icon::ArrowUp, success(), if i.replaces { "Upload, replacing the file on the server" } else { "Upload" }),
                         Act::Download | Act::MkdirLocal => (Icon::ArrowDown, accent(), if i.replaces { "Download, replacing the file on this computer" } else { "Download" }),
-                        Act::DeleteRemote => (Icon::Trash, error(), "Delete on the server"),
+                        Act::DeleteRemote => (Icon::Trash, error(), if trash && !i.is_dir { "Move to the trash folder on the server" } else { "Delete on the server" }),
                         Act::DeleteLocal => (Icon::Trash, error(), "Move to the trash on this computer"),
                     };
                     if i.either && resp.hovered() {

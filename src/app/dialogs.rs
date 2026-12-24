@@ -72,6 +72,8 @@ struct Unfinished {
     unsaved: Vec<String>,
     /// Files that can still be open in an editor.
     editing: Vec<String>,
+    /// Changed in Quick View, and not saved.
+    views: Vec<String>,
 }
 
 impl CyberTuxApp {
@@ -85,10 +87,14 @@ impl CyberTuxApp {
         self.bookmark_window(ctx, acts);
         self.import_window(ctx);
         self.sync_window(ctx);
+        self.schedules_window(ctx);
+
+        self.viewers_ui(ctx);
 
         self.connect_dialog(ctx);
         self.login_dialog(ctx);
         self.host_key_dialog(ctx);
+        self.cert_dialog(ctx);
         self.create_dialog(ctx);
         self.goto_dialog(ctx, acts);
         self.rename_dialog(ctx);
@@ -97,6 +103,8 @@ impl CyberTuxApp {
         self.local_dialogs(ctx);
         self.vanished_dialog(ctx);
         self.exists_dialog(ctx);
+        self.kept_dialog(ctx);
+        self.conflict_dialog(ctx);
         self.quit_dialog(ctx);
         self.error_dialog(ctx, acts);
     }
@@ -427,12 +435,12 @@ impl CyberTuxApp {
     // ------------------------------------------------------------------ quitting
 
     fn unfinished(&self) -> Unfinished {
-        let names = |pending: bool| self.edits.iter().filter(|w| w.pending() == pending).map(|w| file_name(&w.remote_path)).collect();
-        Unfinished { transfers: self.queue.active_count(), changing: self.busy_ops > 0 || self.moving.is_some(), unsaved: names(true), editing: names(false) }
+        let names = |pending: bool| self.edits.iter().filter(|w| w.pending() == pending && (pending || !w.quick)).map(|w| file_name(&w.remote_path)).collect();
+        Unfinished { transfers: self.queue.active_count(), changing: self.busy_ops > 0 || self.moving.is_some(), unsaved: names(true), editing: names(false), views: self.unsaved_views().map(String::from).collect() }
     }
 
     pub(super) fn can_quit(&self) -> bool {
-        self.queue.active_count() == 0 && self.busy_ops == 0 && self.moving.is_none() && self.edits.is_empty()
+        self.queue.active_count() == 0 && self.busy_ops == 0 && self.moving.is_none() && self.edits.iter().all(|w| w.quick && !w.pending()) && self.unsaved_views().next().is_none()
     }
 
     fn quit_dialog(&mut self, ctx: &egui::Context) {
@@ -460,6 +468,12 @@ impl CyberTuxApp {
             }
             if !u.unsaved.is_empty() {
                 ui.label(RichText::new(format!("Your changes in {} aren't on the server yet.", names(&u.unsaved))).color(error()));
+            }
+            if !u.unsaved.is_empty() {
+                ui.label(RichText::new("They're kept on this computer. CyberTux offers them the next time.").small().color(muted()));
+            }
+            if !u.views.is_empty() {
+                ui.label(RichText::new(format!("You changed {} without saving. Those changes are lost.", names(&u.views))).color(error()));
             }
             if !u.editing.is_empty() {
                 ui.label(format!("You opened {} for editing. Changes that you save after quitting won't be uploaded.", names(&u.editing)));
@@ -841,9 +855,7 @@ fn connection_form(ui: &mut egui::Ui, f: &mut Form, sfx: &str) -> bool {
                 ui.end_row();
             }
             if matches!(f.bm.protocol, Protocol::Ftps | Protocol::WebDavs) {
-                ui.label("");
-                ui.checkbox(&mut f.bm.accept_invalid_certs, "Accept untrusted (self-signed) certificates");
-                ui.end_row();
+                CyberTuxApp::cert_row(ui, &mut f.bm);
             }
         });
     });

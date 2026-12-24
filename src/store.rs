@@ -119,6 +119,8 @@ pub struct SyncPair {
     pub delete: bool,
     #[serde(default)]
     pub skip: String,
+    #[serde(default)]
+    pub trash: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -372,14 +374,40 @@ pub fn merge_settings(ours: &Settings, before: &Settings, theirs: Settings) -> S
 pub fn write_atomic(path: PathBuf, content: &str) -> Result<()> {
     // Several windows can be open, each a program of its own.
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, content).with_context(|| format!("writing {}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(content.as_bytes())?;
+        // On the disk before it gets its name: otherwise a power cut could leave an empty file.
+        f.sync_all()
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
     }
     std::fs::rename(&tmp, &path)?;
+    sync_folder(path.parent());
     Ok(())
+}
+
+/// Make sure a new name is on the disk too. (Windows does that by itself.)
+fn sync_folder(dir: Option<&std::path::Path>) {
+    #[cfg(unix)]
+    if let Some(d) = dir.and_then(|d| std::fs::File::open(d).ok()) {
+        // Some network disks can't do this; the file itself is there anyway.
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 // ---------- secrets ----------

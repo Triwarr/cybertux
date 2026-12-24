@@ -55,6 +55,11 @@ impl Keys {
         paste
     }
 
+    /// Space by itself, not in the middle of a name that's being typed.
+    pub fn space(&self, i: &egui::InputState) -> bool {
+        self.typed.is_empty() && key(i, Key::Space)
+    }
+
     /// Typing the first letters of a name goes to it; the same letter again goes to the next
     /// name that starts with it.
     pub fn typed(&mut self, i: &egui::InputState, len: usize, at: Option<usize>, name: impl Fn(usize) -> String) -> Option<usize> {

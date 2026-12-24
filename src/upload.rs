@@ -13,7 +13,7 @@ use crate::files;
 use crate::ftp_conn;
 use crate::model::{file_name, join_path, norm_path, parent_path, RemoteEntry};
 use crate::net::{is_connection_error, plain};
-use crate::remote::{guard, CopyOpts, Progress, Remote, SendError, SharedRemote, STALL};
+use crate::remote::{guard, CopyOpts, Progress, Remote, SendError, SharedRemote, Version, STALL};
 use crate::resume::{self, Entry, Lock, Source, Ticket};
 use crate::webdav;
 use anyhow::{bail, Context, Result};
@@ -44,7 +44,43 @@ pub enum There {
     Keep,
     /// Replace it if it's still this one (size and date).
     Only(Box<RemoteEntry>),
+    /// Replace it if it's still the version somebody has open. That's updated afterwards.
+    Same(Arc<Base>),
 }
+
+/// The version on the server that a copy on this computer was made from, or that came from it.
+/// None: there's no such file.
+#[derive(Debug, Default)]
+pub struct Base(Mutex<Option<Version>>);
+
+impl Base {
+    pub fn new(v: Option<Version>) -> Arc<Base> {
+        Arc::new(Base(Mutex::new(v)))
+    }
+
+    pub fn get(&self) -> Option<Version> {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub fn set(&self, v: Option<Version>) {
+        *self.0.lock().unwrap() = v;
+    }
+}
+
+/// The file on the server isn't the one that was expected anymore.
+#[derive(Debug, Clone)]
+pub struct ChangedThere {
+    /// What's there now. None: it's gone.
+    pub now: Option<Version>,
+}
+
+impl std::fmt::Display for ChangedThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("it changed on the server in the meantime, so it was left alone")
+    }
+}
+
+impl std::error::Error for ChangedThere {}
 
 pub struct Upload<'a> {
     pub local: &'a Path,
@@ -106,6 +142,11 @@ pub async fn upload(r: &SharedRemote, up: Upload<'_>, prog: &Arc<Progress>) -> R
         match sent {
             Sent::Done(name) => {
                 *prog.partial.lock().unwrap() = None;
+                // Before the lock is gone: the next version is compared with this one.
+                if let There::Same(b) = &up.there {
+                    let now = guard(prog, STALL, r.version(&name)).await.ok().flatten();
+                    b.set(Some(now.unwrap_or(Version { size: Some(source.size), ..Default::default() })));
+                }
                 return Ok(Done { to: Some(name), size: source.size, modified: source.modified, remark });
             }
             Sent::Skip => return Ok(Done { size: source.size, modified: source.modified, ..Default::default() }),
@@ -158,7 +199,11 @@ struct One<'a, 'u> {
 
 impl One<'_, '_> {
     fn may_replace(&self) -> bool {
-        !matches!(self.up.there, There::Keep)
+        match &self.up.there {
+            There::Keep => false,
+            There::Same(b) => b.get().is_some(),
+            _ => true,
+        }
     }
 
     /// Has the local file stayed the same until now?
@@ -182,14 +227,32 @@ impl One<'_, '_> {
         Ok(if self.same_source() { Sent::Done(to.to_string()) } else { Sent::Changed })
     }
 
-    /// With `There::Only`: is it still that file?
+    /// Is it still the file that may be replaced?
     async fn check_expected(&self, to: &str) -> Result<()> {
-        let There::Only(e) = &self.up.there else { return Ok(()) };
-        let now = guard(self.prog, STALL, self.r.version(to)).await?;
-        if now.is_some_and(|n| n.same(&crate::remote::Version::of(e))) {
+        let want = match &self.up.there {
+            There::Only(e) => Some(Version::of(e)),
+            There::Same(b) => b.get(),
+            _ => return Ok(()),
+        };
+        // An earlier attempt of this same transfer wrote (half of) it.
+        if self.up.begun.lock().unwrap().contains(to) {
             return Ok(());
         }
-        bail!("it changed on the server in the meantime, so it was left alone");
+        let now = guard(self.prog, STALL, self.r.version(to)).await?;
+        let same = match (&now, &want) {
+            (Some(n), Some(w)) => n.same(w),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return Ok(());
+        }
+        // The connection may have been lost just after it got its name: then it's this very file.
+        let ours = Version { size: Some(self.source.size), modified: Some(self.source.modified), prec: 1, tag: String::new() };
+        if self.up.opts.keep_dates && now.as_ref().is_some_and(|n| n.size.is_some() && n.modified.is_some() && n.same(&ours)) {
+            return Ok(());
+        }
+        Err(ChangedThere { now }.into())
     }
 
     async fn to_server(&mut self, to: &str, known: &Known) -> Result<Sent> {
@@ -257,6 +320,14 @@ impl One<'_, '_> {
         self.dress(&part, old).await;
         if self.prog.cancelled() {
             return Err(self.leave(part, anyhow::anyhow!("Cancelled")));
+        }
+        // Sending it can take long. Look once more, just before the old one goes.
+        if let Err(e) = self.check_expected(to).await {
+            if is_connection_error(&e) {
+                return Err(self.leave(part, e));
+            }
+            self.drop_part(part).await;
+            return Err(e);
         }
         let Part { place, ticket, fresh } = part;
         match self.name(to, real, &place, &ticket, old, replace).await {

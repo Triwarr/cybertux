@@ -116,6 +116,9 @@ release is built automatically by GitHub from the source code in this repository
 - **Upload**, **Download** or **Mirror** (both ways). You first get a list of what will change,
   and can untick anything or turn its direction around. Nothing is deleted unless you ask for it.
 - **Keep the server up to date**: every file you save is uploaded by itself while CyberTux is open.
+- **On a schedule**: every hour, day or week. CyberTux shows the changes first, or makes them by
+  itself, and always asks when much would be deleted. `cybertux --sync` does it from a terminal or cron.
+- Files that a synchronization deletes on the server can go to a **trash folder** there.
 
 <p align="center"><img src="docs/screenshots/light-synchronize.png" width="800" alt="Synchronize: the list of changes, before anything is changed"></p>
 
@@ -126,7 +129,10 @@ release is built automatically by GitHub from the source code in this repository
   copy instead of move).
 - **Cut, Copy and Paste**, also to and from your file manager, and **Duplicate**. Moving and
   copying never overwrite anything.
-- **Edit in place**: open a remote file in your own editor and it's uploaded every time you save.
+- **Quick View**: press Space to look at a text file or picture, and change text right there.
+- **Edit in place**: open a remote file in your own editor and it's uploaded every time you save. If
+  someone else changed it meanwhile, CyberTux shows both versions and lets you choose. Your changes
+  survive a crash.
 - **Open Terminal Here**, in a folder on your computer or on an SFTP server.
 - **Search** in all subfolders (`*` and `?` work too), and calculate the size of a folder.
 - **Share a file from cloud storage** with a link that works for an hour, a day or a week.
@@ -134,12 +140,25 @@ release is built automatically by GitHub from the source code in this repository
   many files at once, hidden files.
 - **Work as root** over SFTP with “Work as root (sudo)” in the bookmark.
 
+<table>
+  <tr>
+    <th>Quick View: press Space</th>
+    <th>Someone else changed your file? You choose</th>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/quick-view.png" alt="Quick View of a text file on the server"></td>
+    <td><img src="docs/screenshots/compare.png" alt="Both versions of a file, compared line by line"></td>
+  </tr>
+</table>
+
 **And also**
 - **Tabs** and several windows, for several servers at once.
 - **Import** your sites from FileZilla, WinSCP and Cyberduck. Servers from your `~/.ssh/config`,
   jump hosts included, work by their short name.
 - Bookmarks (in folders, if you like) and history, with passwords kept safe in the system keyring (KWallet / GNOME
   Keyring on Linux, Credential Manager on Windows, Keychain on macOS), never in plain text.
+- **Knows who it's talking to**: SSH host keys, SSH certificate authorities, and self-signed TLS
+  certificates that are remembered by their fingerprint. You're warned when one changes.
 - Light and dark mode, following your system or set by hand (View → Appearance), and larger or
   smaller text.
 - **Welcome to the Future**: your files in a live 3D datacenter, where every transfer is a machine
@@ -165,8 +184,8 @@ You'll find everything in the same menus, with the same names:
 | Filter and search in subfolders | the search field (Ctrl+F); press Enter to include subfolders |
 | Retry failed connections | **Edit → Preferences… → Connection** |
 
-New here: **View → Show Local Files (Two Panes)**, and **Then keep the server up to date** in
-Synchronize. Not here yet: see [Known limitations](#known-limitations).
+New here: **View → Show Local Files (Two Panes)**, **Quick View** (Space), and **Then keep the server
+up to date** and **Repeat** in Synchronize. Not here yet: see [Known limitations](#known-limitations).
 
 ### Protocols
 
@@ -195,6 +214,7 @@ New Folder at the top level creates a bucket.
 | Ctrl+B / Ctrl+T | Bookmarks / transfers |
 | Ctrl+Shift+B / Ctrl+E | New bookmark / edit bookmark |
 | Enter | Open folder / file |
+| Space | Quick View |
 | ↑ ↓ Home End PgUp PgDn | Move through the list (with Shift: select) |
 | Type a name | Jump to it |
 | Backspace or Ctrl+↑ | Up one folder |

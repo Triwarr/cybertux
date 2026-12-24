@@ -96,6 +96,8 @@ pub struct Handler {
     /// When set, accept exactly this key (user just approved it).
     trusted: Option<PublicKey>,
     issue: Arc<Mutex<Option<HostKeyIssue>>>,
+    /// Why it's not to be trusted at all.
+    refused: Arc<Mutex<Option<String>>>,
 }
 
 impl client::Handler for Handler {
@@ -111,9 +113,19 @@ impl client::Handler for Handler {
                 return Ok(true);
             }
         }
+        if let PublicKeyOrCertificate::Certificate(c) = server {
+            if let Some(ok) = known_hosts::check_certificate(&self.host, self.port, c) {
+                let Err(e) = ok else { return Ok(true) };
+                *self.refused.lock().unwrap() = Some(e.to_string());
+                return Ok(false);
+            }
+        }
         let changed = match known_hosts::check(&self.host, self.port, &key) {
             Verdict::Known => return Ok(true),
-            Verdict::Revoked => bail!("The key of {} is marked as revoked in known_hosts: it's no longer to be trusted.", self.host),
+            Verdict::Revoked => {
+                *self.refused.lock().unwrap() = Some(format!("The key of {} is marked as revoked in known_hosts: it's no longer to be trusted.", self.host));
+                return Ok(false);
+            }
             Verdict::Changed => true,
             Verdict::Unknown => false,
         };
@@ -216,19 +228,26 @@ fn reach(t: Target, trusted: Option<PublicKey>, depth: usize) -> Pin<Box<dyn Fut
         let known = (alias.clone().unwrap_or_else(|| host.clone()), if alias.is_some() { 22 } else { port });
         let mut preferred = russh::Preferred::default();
         preferred.key = known_hosts::preferred(&known.0, known.1, &preferred.key).into();
+        // Only for someone whose signature we know.
+        if known_hosts::has_authority(&known.0, known.1) {
+            preferred.host_key_certificates = preferred.key.clone();
+        }
         let config = client::Config {
             inactivity_timeout: Some(Duration::from_secs(600)),
             keepalive_interval: Some(Duration::from_secs(30)),
             preferred,
             ..Default::default()
         };
-        let issue = Arc::new(Mutex::new(None));
-        let handler = Handler { host: known.0, port: known.1, trusted, issue: issue.clone() };
+        let (issue, refused) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        let handler = Handler { host: known.0, port: known.1, trusted, issue: issue.clone(), refused: refused.clone() };
         let handle = match tokio::time::timeout(CONNECT, client::connect_stream(Arc::new(config), stream, handler)).await {
             Err(_) => return Err(lost(format!("{host} accepted the connection on port {port}, but then said nothing. Is that really an SSH server?"))),
             Ok(Err(e)) => {
                 if let Some(i) = issue.lock().unwrap().take() {
                     return Err(i.into());
+                }
+                if let Some(why) = refused.lock().unwrap().take() {
+                    bail!(why);
                 }
                 let network = is_connection_error(&e) || e.chain().any(|c| matches!(c.downcast_ref(), Some(russh::Error::IO(_))));
                 return Err(if network { lost(format!("{host} closed the connection on port {port} before the login: {e}")) } else { e.context(format!("Could not connect to {host} on port {port}. Is that really an SSH server?")) });

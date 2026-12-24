@@ -2,7 +2,7 @@
 //! copy (or delete) to bring them in line. Nothing here changes any file: the result is a
 //! list the user can review, which the transfer queue then carries out.
 
-use crate::model::{join_path, local_name, norm_path, RemoteEntry};
+use crate::model::{file_name, join_path, local_name, norm_path, parent_path, RemoteEntry};
 use crate::files::is_temp_name;
 use crate::net::is_connection_error;
 use crate::remote::{has_odd_name, SharedRemote};
@@ -23,6 +23,25 @@ pub enum Direction {
     Mirror,
 }
 
+/// The folder on the server for files that a synchronization would delete.
+pub const TRASH: &str = ".cybertux-trash";
+
+/// Where files go that are deleted now: next to the synchronized folder, so a website doesn't
+/// show them.
+pub fn trash_place(root: &str, cloud: bool) -> String {
+    let root = norm_path(root);
+    let when = chrono::Local::now().format("%Y-%m-%d %H.%M.%S");
+    // Nothing is beside the top of the server, or beside a bucket.
+    let top = root == "/" || cloud && root.matches('/').count() == 1;
+    let dir = if top { join_path(&root, TRASH) } else { join_path(&join_path(&parent_path(&root), TRASH), &file_name(&root)) };
+    join_path(&dir, &when.to_string())
+}
+
+/// When nothing can be made there: in the folder itself.
+pub fn trash_inside(root: &str, place: &str) -> String {
+    join_path(&join_path(&norm_path(root), TRASH), &file_name(place))
+}
+
 /// Names to leave out, such as `.git; *.tmp; node_modules`.
 #[derive(Debug, Clone, Default)]
 pub struct Filter(Vec<String>);
@@ -35,7 +54,7 @@ impl Filter {
     /// Whether to leave out the item with this path (relative to the synchronized folder).
     pub fn skips(&self, rel: &str) -> bool {
         let name = rel.rsplit('/').next().unwrap_or(rel);
-        is_temp_name(name) || cfg!(target_os = "macos") && name == ".DS_Store" || self.0.iter().any(|p| glob(p, if p.contains('/') { rel } else { name }))
+        is_temp_name(name) || rel.split('/').any(|p| p == TRASH) || cfg!(target_os = "macos") && name == ".DS_Store" || self.0.iter().any(|p| glob(p, if p.contains('/') { rel } else { name }))
     }
 }
 
@@ -393,6 +412,11 @@ pub struct Item {
 }
 
 impl Item {
+    #[cfg(test)]
+    pub fn for_test(act: Act) -> Item {
+        Item { on: true, act, either: false, why: "", rel: "a".into(), local: PathBuf::new(), remote: "/a".into(), is_dir: false, replaces: false, lsize: 1, rsize: 1, lmod: None, rmod: None, prec: 1 }
+    }
+
     /// Bytes this will transfer.
     pub fn bytes(&self) -> u64 {
         match self.act {
@@ -800,6 +824,8 @@ pub struct Watch {
     pub stop: Arc<AtomicBool>,
     pub status: Arc<Mutex<String>>,
     pub ask: Arc<Mutex<Ask>>,
+    /// Deleted files go to a folder on the server.
+    pub trash: bool,
 }
 
 pub struct WatchSetup {

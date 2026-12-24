@@ -147,9 +147,10 @@ pub struct Bookmark {
     pub endpoint: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bucket_id: String,
-    /// Accept self-signed / untrusted TLS certificates (FTPS, WebDAV over HTTPS).
-    #[serde(default)]
-    pub accept_invalid_certs: bool,
+    /// FTPS and WebDAV: the certificate the user trusts, though no authority vouches for it:
+    /// "host:port SHA-256".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cert: String,
     /// Store the password / key passphrase in the system keyring.
     #[serde(default = "yes")]
     pub save_secret: bool,
@@ -194,7 +195,7 @@ impl Default for Bookmark {
             bucket: String::new(),
             endpoint: String::new(),
             bucket_id: String::new(),
-            accept_invalid_certs: false,
+            cert: String::new(),
             save_secret: true,
             timezone: String::new(),
             jump: String::new(),
@@ -205,6 +206,22 @@ impl Default for Bookmark {
 }
 
 impl Bookmark {
+    fn place(&self) -> String {
+        let port = if self.port == 0 { self.protocol.default_port() } else { self.port };
+        format!("{}:{port}", self.host.trim().to_lowercase())
+    }
+
+    /// The fingerprint of the certificate that was trusted for this server.
+    pub fn pinned_cert(&self) -> Option<String> {
+        let (place, print) = self.cert.split_once(' ')?;
+        // Another server has its own.
+        (place == self.place()).then(|| print.to_string())
+    }
+
+    pub fn pin_cert(&mut self, fingerprint: &str) {
+        self.cert = format!("{} {fingerprint}", self.place());
+    }
+
     pub fn display_name(&self) -> String {
         if !self.name.trim().is_empty() {
             return self.name.clone();

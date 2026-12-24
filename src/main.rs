@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod cert;
 mod claims;
 mod clock;
 mod cloud;
@@ -29,8 +30,10 @@ mod net;
 mod objects;
 mod remote;
 mod resume;
+mod schedule;
 mod selftest;
 mod sftp;
+mod signing;
 mod ssh;
 mod ssh_config;
 mod store;
@@ -75,6 +78,8 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(|a| a == "--help" || a == "-h").unwrap_or(false) {
         println!("CyberTux {}: file transfers over SFTP, FTP, WebDAV and cloud storage\n", env!("CARGO_PKG_VERSION"));
         println!("Usage: cybertux [address]        for example: cybertux sftp://me@example.com/var/www");
+        println!("       cybertux --sync           carry out the scheduled synchronizations whose time it is");
+        println!("       cybertux --sync --all     all of them, now. With --dry-run it only tells what would change");
         println!("       cybertux --update         get the latest version");
         println!("       cybertux --version");
         return Ok(());
@@ -86,6 +91,28 @@ fn main() -> eframe::Result<()> {
                 update::start_next();
                 std::process::exit(0)
             }
+            Err(e) => {
+                eprintln!("CyberTux: {}", net::plain(&e));
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(cmd @ ("--new-update-key" | "--sign-update")) = args.get(1).map(String::as_str) {
+        let r = match (cmd, args.get(2), args.get(3)) {
+            ("--new-update-key", Some(f), _) => signing::make(f),
+            ("--sign-update", Some(v), Some(f)) => signing::sign_file(v, f),
+            _ => Err(anyhow::anyhow!("Usage: --new-update-key FILE, or --sign-update VERSION SHA256SUMS.txt")),
+        };
+        if let Err(e) = r {
+            eprintln!("CyberTux: {e:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    if args.get(1).map(|a| a == "--sync").unwrap_or(false) {
+        let has = |w: &str| args.iter().skip(2).any(|a| a == w);
+        match rt.block_on(schedule::in_terminal(has("--all"), has("--dry-run"))) {
+            Ok(good) => std::process::exit(if good { 0 } else { 1 }),
             Err(e) => {
                 eprintln!("CyberTux: {}", net::plain(&e));
                 std::process::exit(1);

@@ -155,7 +155,13 @@ impl CyberTuxApp {
             j => here(&t.remote).map(|tab| Spot::Water { tab, dir: j.remote_dir() }),
         };
         let arrived = if n > 1 { "arrived" } else { "is" };
+        // Only to look at it, or to edit it: where the copy is doesn't matter to anyone.
+        let opened = t.for_opening();
+        let show = show.filter(|_| !opened);
         let (text, detail) = match t.status() {
+            Status::Failed(e) if opened => (format!("{what} can't be opened"), first_line(&e)),
+            Status::Done if opened => (format!("{what} opened"), short_size(t.moved())),
+            Status::Failed(e) if t.changed_there().is_some() => (format!("{what} changed on the server, so yours isn't there yet"), first_line(&e)),
             Status::Failed(e) => (format!("{what} didn't get to {to}"), first_line(&e)),
             _ if t.all_skipped() => (format!("{what} stayed as {} in {to}", if n > 1 { "they were" } else { "it was" }), "Nothing was replaced".into()),
             _ => (format!("{what} {arrived} in {to}"), short_size(t.moved())),

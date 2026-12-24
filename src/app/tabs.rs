@@ -23,6 +23,7 @@ pub(super) struct Tab {
     error_seen: Option<String>,
     pw_prompt: Option<PwPrompt>,
     host_prompt: Option<(HostKeyIssue, Bookmark, Login)>,
+    cert_prompt: Option<cert_ui::CertPrompt>,
     rename_dlg: Option<About<(RemoteEntry, String)>>,
     create_dlg: Option<About<(NameFor, String, String)>>,
     goto_dlg: Option<String>,
@@ -58,6 +59,7 @@ impl Tab {
             error_seen: None,
             pw_prompt: None,
             host_prompt: None,
+            cert_prompt: None,
             rename_dlg: None,
             create_dlg: None,
             goto_dlg: None,
@@ -79,7 +81,7 @@ impl Tab {
 
     /// It can't go on without the user.
     fn asks(&self) -> bool {
-        self.pw_prompt.is_some() || self.host_prompt.is_some()
+        self.pw_prompt.is_some() || self.host_prompt.is_some() || self.cert_prompt.is_some()
     }
 
     fn has(&self, r: &SharedRemote) -> bool {
@@ -113,6 +115,7 @@ impl CyberTuxApp {
         swap(&mut self.error_seen, &mut t.error_seen);
         swap(&mut self.pw_prompt, &mut t.pw_prompt);
         swap(&mut self.host_prompt, &mut t.host_prompt);
+        swap(&mut self.cert_prompt, &mut t.cert_prompt);
         swap(&mut self.rename_dlg, &mut t.rename_dlg);
         swap(&mut self.create_dlg, &mut t.create_dlg);
         swap(&mut self.goto_dlg, &mut t.goto_dlg);
@@ -198,7 +201,7 @@ impl CyberTuxApp {
 
     /// The tab in front is needed for something else: is it free?
     pub(super) fn tab_in_use(&self) -> bool {
-        self.session.is_some() || self.connecting.is_some() || self.pw_prompt.is_some() || self.host_prompt.is_some()
+        self.session.is_some() || self.connecting.is_some() || self.pw_prompt.is_some() || self.host_prompt.is_some() || self.cert_prompt.is_some()
     }
 
     /// All servers that are connected, the one in front first.

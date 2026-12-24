@@ -164,6 +164,8 @@ pub struct SyncJob {
     pub remote_dirs: HashSet<String>,
     /// Set for changes made by "keep the server up to date".
     pub watch: Option<u64>,
+    /// Files that are deleted on the server go to this folder there.
+    pub trash: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +317,9 @@ pub struct Transfer {
     pub overwrite: OverwriteMode,
     pub answers: Arc<Answers>,
     pub keep_dates: bool,
+    pub base: Option<Arc<upload::Base>>,
+    /// With `base`: it was another version, which was left alone.
+    changed: Mutex<Option<upload::ChangedThere>>,
     /// The connection this transfer belongs to (retries reuse it).
     pub remote: SharedRemote,
     pub progress: Arc<Progress>,
@@ -351,6 +356,16 @@ pub struct Transfer {
 }
 
 impl Transfer {
+    /// A copy to look at or to edit, not one the user keeps.
+    pub fn for_opening(&self) -> bool {
+        matches!(&self.job, Job::Download { local_dir, .. } if local_dir.starts_with(crate::app::edit_copies()))
+    }
+
+    /// Somebody else changed the file on the server.
+    pub fn changed_there(&self) -> Option<upload::ChangedThere> {
+        self.changed.lock().unwrap().clone()
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
@@ -472,6 +487,8 @@ pub struct Request {
     pub partials: HashSet<String>,
     /// Start over instead of continuing unfinished files (Reload).
     pub start_over: bool,
+    /// One file that's being edited: only replace the version it was made from.
+    pub base: Option<Arc<upload::Base>>,
     pub on_done: Option<Box<dyn FnOnce() + Send>>,
     /// Called (from a worker thread) when it finishes.
     pub notify: Notify,
@@ -558,6 +575,8 @@ impl Queue {
             overwrite: req.overwrite,
             answers: req.answers,
             keep_dates: req.keep_dates,
+            base: req.base,
+            changed: Mutex::default(),
             remote: req.remote,
             progress: Arc::new(Progress::default()),
             status: Mutex::new(Status::Queued),
@@ -806,6 +825,7 @@ async fn run(remote: &SharedRemote, t: &Arc<Transfer>, how: How, again: bool) ->
         made: tokio::sync::Mutex::new(made),
         names: tokio::sync::Mutex::new(HashMap::new()),
         memory: tokio::sync::OnceCell::new(),
+        trash: tokio::sync::OnceCell::new(),
     };
     let mut problems = work.problems.clone();
     let mut failed = 0;
@@ -1258,6 +1278,8 @@ struct Ctx<'a> {
     names: tokio::sync::Mutex<HashMap<String, HashMap<String, RemoteEntry>>>,
     /// What's known from earlier synchronizations.
     memory: tokio::sync::OnceCell<sync::Memory>,
+    /// The folder on the server for files that are deleted, once it's there.
+    trash: tokio::sync::OnceCell<String>,
 }
 
 const CHANGED_THERE: &str = "it changed on the server after comparing, so it was left alone";
@@ -1366,11 +1388,40 @@ impl Ctx<'_> {
                 if !same {
                     bail!("{CHANGED_THERE}");
                 }
-                self.ask(self.remote.delete(path, false, false)).await?;
+                match &self.t.job {
+                    Job::Sync(j) if j.trash.is_some() => self.to_trash(j, path).await?,
+                    _ => self.ask(self.remote.delete(path, false, false)).await?,
+                }
                 self.t.learned.lock().unwrap().push(Learned::Gone(path.clone()));
                 Ok(())
             }
         }
+    }
+
+    /// Move a file to the trash folder on the server. If that doesn't work, it stays where it is.
+    async fn to_trash(&self, j: &SyncJob, path: &str) -> Result<()> {
+        let beside = j.trash.clone().unwrap_or_default();
+        let place = self
+            .trash
+            .get_or_try_init(|| async {
+                for p in [beside.clone(), sync::trash_inside(&j.remote, &beside)] {
+                    let refused = self.make_dir(&p).await;
+                    if refused.as_ref().is_some_and(is_connection_error) || self.t.progress.cancelled() {
+                        return Err(refused.unwrap_or_else(|| anyhow!("Cancelled")));
+                    }
+                    let there = matches!(**self.remote, Remote::Cloud(_)) || self.ask(self.remote.stat(&p)).await.is_ok_and(|e| e.is_some_and(|e| e.is_dir));
+                    if there {
+                        return Ok(p);
+                    }
+                }
+                bail!("No folder can be made on the server for deleted files, so nothing was deleted")
+            })
+            .await?;
+        let to = join_path(place, &sync::rel_to(&j.remote, path));
+        if let Some(e) = self.make_dir(&parent_path(&to)).await.filter(|e| is_connection_error(e) || self.t.progress.cancelled()) {
+            return Err(e);
+        }
+        self.ask(self.remote.rename(path, &to, false)).await.with_context(|| format!("It couldn't be moved to {}", parent_path(&to)))
     }
 
     async fn memory(&self) -> &sync::Memory {
@@ -1588,6 +1639,9 @@ impl Ctx<'_> {
                 return Err(e);
             }
         }
+        if let Some(b) = self.t.base.clone().filter(|_| !self.many) {
+            return self.put_edited(from, to, b, prog).await;
+        }
         let first = self.t.picked.lock().unwrap().get(to).cloned();
         let mode = match over {
             Expect::Setting if self.how.overwrite == OverwriteMode::Ask => self.ask_remote(s, to, first.is_some()).await?,
@@ -1624,6 +1678,23 @@ impl Ctx<'_> {
             self.t.learned.lock().unwrap().push(Learned::Uploaded(from.to_path_buf(), (done.size, done.modified), to));
         }
         Ok(())
+    }
+
+    /// A file that was changed on this computer. Somebody else may have changed the one on the server.
+    async fn put_edited(&self, from: &Path, to: &str, base: Arc<upload::Base>, prog: &Arc<Progress>) -> Result<()> {
+        // With a new name, that appeared on the server in the meantime.
+        let pick = |p: String| -> futures::future::BoxFuture<'_, Result<Option<String>>> {
+            Box::pin(async move {
+                let now = self.ask(self.remote.version(&p)).await?;
+                Err(upload::ChangedThere { now }.into())
+            })
+        };
+        let up = Upload { local: from, to: to.to_string(), known: Known::Nothing, there: upload::There::Same(base), opts: self.how.copy, pick: &pick, begun: &self.t.begun };
+        let done = upload::upload(self.remote, up, prog).await;
+        if let Some(c) = done.as_ref().err().and_then(|e| e.chain().find_map(|c| c.downcast_ref::<upload::ChangedThere>())) {
+            *self.t.changed.lock().unwrap() = Some(c.clone());
+        }
+        done.map(|_| ())
     }
 
     /// What's known about a file on the server, from the list of its folder.

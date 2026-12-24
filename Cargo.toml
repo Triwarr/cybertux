@@ -1,8 +1,8 @@
 [package]
 name = "cybertux"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
-description = "A native file transfer client for Linux and Windows: SFTP, FTP, WebDAV, S3 and more"
+description = "A native file transfer client for Linux, Windows and macOS: SFTP, FTP, WebDAV, S3 and more"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Triwarr/cybertux"
 authors = ["Triwarr"]
@@ -19,7 +19,7 @@ russh = { version = "0.65", default-features = false, features = ["flate2", "rin
 russh-sftp = { version = "4", features = ["raw-string"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
+rustls-platform-verifier = "0.7"
 ring = "0.17"
 base64 = "0.23"
 icu_normalizer = "2"
@@ -38,7 +38,8 @@ directories = "6"
 uuid = { version = "1", features = ["v4", "serde"] }
 anyhow = "1"
 humansize = "2"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+similar = "2"
 chrono = "0.4"
 notify = "8"
 arboard = { version = "3.7", default-features = false }

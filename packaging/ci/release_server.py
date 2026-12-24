@@ -28,7 +28,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == f"/tag/v{version}":
             self.answer(200, b"release")
         elif self.path == f"/download/v{version}/SHA256SUMS.txt":
-            sums = (f"{hashlib.sha256(self.read(f)).hexdigest()}  {f}\n" for f in sorted(os.listdir(folder)))
+            sums = (f"{hashlib.sha256(self.read(f)).hexdigest()}  {f}\n" for f in sorted(os.listdir(folder)) if not f.endswith('.sig'))
             self.answer(200, "".join(sums).encode())
         elif self.path == f"/download/v{version}/{name}" and name in os.listdir(folder):
             self.answer(200, self.read(name))

@@ -1,10 +1,12 @@
 //! Getting the latest version from GitHub, when the user wants it.
 //!
 //! Checking asks GitHub which release is the latest; nothing else is sent. A download is only
-//! used when it matches the checksum that's published with the release. How it's installed
+//! used when it matches the checksum that's published with the release, and when that has the
+//! right signature (see `signing`). How it's installed
 //! depends on how this copy was installed (see `Way`).
 
 use crate::net::root_cause;
+use crate::signing;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures::StreamExt;
 use std::io::Write;
@@ -137,6 +139,14 @@ fn base() -> String {
     std::env::var("CYBERTUX_UPDATE_SERVER").ok().filter(|s| s.starts_with("http://127.0.0.1:")).unwrap_or_else(|| RELEASES.into())
 }
 
+/// The key that a release has to be signed with. (A test server on this computer has its own.)
+fn key() -> Option<String> {
+    match std::env::var("CYBERTUX_UPDATE_TEST_KEY") {
+        Ok(k) if base() != RELEASES => Some(k),
+        _ => signing::key().map(String::from),
+    }
+}
+
 fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent(concat!("CyberTux/", env!("CARGO_PKG_VERSION")))
@@ -191,6 +201,14 @@ pub async fn check() -> Result<Option<Release>> {
         reqwest::StatusCode::NOT_FOUND => String::new(),
         _ => sums.error_for_status().map_err(unreachable)?.text().await.map_err(unreachable)?,
     };
+    if let Some(key) = key().filter(|_| !sums.is_empty()) {
+        let sig = http.get(format!("{}/download/v{version}/{}", base(), signing::FILE)).send().await.map_err(unreachable)?;
+        let sig = match sig.status() {
+            reqwest::StatusCode::NOT_FOUND => bail!("CyberTux {version} isn't signed, so it can't be installed. If it was published just now, try again in a few minutes."),
+            _ => sig.error_for_status().map_err(unreachable)?.text().await.map_err(unreachable)?,
+        };
+        signing::check(&key, &version, &sums, &sig)?;
+    }
     let sha256 = checksum(&sums, file).with_context(|| format!("CyberTux {version} isn't complete yet. Try again in a few minutes."))?;
     Ok(Some(Release { version, file, sha256 }))
 }
