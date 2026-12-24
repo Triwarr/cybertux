@@ -213,6 +213,7 @@ impl CyberTuxApp {
     pub(super) fn set_theme(&mut self, theme: store::Theme) {
         let on = theme == store::Theme::Ocean;
         self.settings.theme = theme;
+        self.settings.hall = false;
         self.save_settings();
         self.use_settings();
         self.future.home = self.session.is_none();

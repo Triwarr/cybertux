@@ -59,7 +59,7 @@ impl CyberTuxApp {
     }
 
     /// The folder that's open: type another one, or choose one it's in.
-    fn path_field(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>, cwd: &str) {
+    pub(super) fn path_field(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>, cwd: &str) {
         ui.spacing_mut().item_spacing.x = 0.0;
         let list = icons::icon_button(ui, Icon::Caret, false, true, "Folders above this one");
         egui::Popup::menu(&list).show(|ui| {
@@ -92,7 +92,7 @@ impl CyberTuxApp {
         }
     }
 
-    fn bookmark_search(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>, width: f32) {
+    pub(super) fn bookmark_search(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>, width: f32) {
         let field = TextEdit::singleline(&mut self.bookmark_filter).id(Id::unique("bookmark_search")).hint_text("Search").desired_width(width);
         let r = ui.add(field).on_hover_text("Type to find a bookmark by its name, server or username");
         if std::mem::take(&mut self.focus_search) {
@@ -114,7 +114,7 @@ impl CyberTuxApp {
         }
     }
 
-    fn file_search(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>, width: f32) {
+    pub(super) fn file_search(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>, width: f32) {
         let browsing = self.browsing();
         let id = Id::unique("search_field");
         let r = ui
@@ -155,7 +155,8 @@ impl CyberTuxApp {
                 }
                 if !self.edits.is_empty() {
                     let names: Vec<String> = self.edits.iter().map(|w| file_name(&w.remote_path)).collect();
-                    let b = ui.add(egui::Label::new(RichText::new(format!("Editing {} ▾", plural(names.len(), "file"))).size(12.0).color(muted())).sense(Sense::click()));
+                    let b = ui.add(egui::Label::new(RichText::new(format!("Editing {}    ", plural(names.len(), "file"))).size(12.0).color(muted())).sense(Sense::click()));
+                    caret(ui, b.rect.right() - 5.0, b.rect.center().y, muted());
                     egui::Popup::menu(&b).show(|ui| self.edits_menu(ui));
                     b.on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
@@ -448,7 +449,7 @@ impl CyberTuxApp {
     }
 
     /// Why there's nothing to see.
-    fn empty_message(&self, ui: &egui::Ui) {
+    pub(super) fn empty_message(&self, ui: &egui::Ui) {
         let Some(s) = &self.session else { return };
         let (msg, color) = match &s.search {
             Some(f) if f.running => return,
@@ -499,7 +500,7 @@ impl CyberTuxApp {
         let folder_name = |t: &str| if t == "/" { "/".to_string() } else { file_name(t) };
         if !Arc::ptr_eq(&drag.remote, &sess.remote) {
             // Another server, in another tab.
-            let folder = pos.filter(|p| self.remote_rect.contains(*p)).map(|p| self.drop_targets.iter().find(|(r, _)| r.contains(p)).map_or(cwd, |(_, d)| d.clone()));
+            let folder = self.hall.over_server().or_else(|| pos.filter(|p| self.remote_rect.contains(*p)).map(|p| self.drop_targets.iter().find(|(r, _)| r.contains(p)).map_or(cwd, |(_, d)| d.clone())));
             let target = folder.filter(|d| !(cloud && d == "/"));
             self.move_hover = target.clone();
             let cut = ctx.input(|i| i.modifiers.shift);
@@ -522,9 +523,11 @@ impl CyberTuxApp {
         let invalid = |p: &str| items.iter().any(|e| p == e.path || p.starts_with(&format!("{}/", e.path)));
         let mut target = pos
             .and_then(|p| self.drop_targets.iter().find(|(r, _)| r.contains(p)).map(|(_, d)| d.clone()))
-            .filter(|d| !invalid(d));
+            .or_else(|| self.hall.over_server())
+            .filter(|d| !invalid(d) && *d != cwd);
         // Dragged onto the local pane: download into that folder.
-        if let Some(dir) = pos.filter(|p| self.settings.local_pane && self.local.rect.contains(*p)).map(|p| self.local.folder_at(p)) {
+        let here = pos.filter(|p| self.local.rect.contains(*p)).map(|p| self.local.folder_at(p)).or_else(|| self.hall.over_here());
+        if let Some(dir) = here.filter(|_| self.settings.local_pane || self.settings.hall) {
             self.move_hover = None;
             self.local.hover = Some(dir.clone());
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
@@ -609,7 +612,7 @@ impl CyberTuxApp {
         let list = self.shown_bookmarks(history);
         let filtered = !self.bookmark_filter.trim().is_empty();
         egui::Panel::bottom(if history { "hist_bar" } else { "bm_bar" })
-            .frame(egui::Frame::new().fill(toolbar_bg()).inner_margin(4.0).stroke(Stroke::new(1.0, border())))
+            .frame(egui::Frame::new().fill(list_bg(toolbar_bg())).inner_margin(4.0).stroke(Stroke::new(1.0, border())))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if history {
@@ -633,7 +636,7 @@ impl CyberTuxApp {
                     });
                 });
             });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(bg())).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(list_bg(bg()))).show(ui, |ui| {
             if list.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(60.0);

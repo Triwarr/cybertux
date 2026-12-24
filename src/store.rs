@@ -73,6 +73,17 @@ pub struct Settings {
     pub folded: Vec<String>,
     #[serde(default)]
     pub theme: Theme,
+    /// "Welcome to the Future": the warehouse, whichever theme there is otherwise.
+    #[serde(default)]
+    pub hall: bool,
+    /// How much detail the warehouse has, 0 to 4. None: not measured yet.
+    #[serde(default)]
+    pub hall_detail: Option<u8>,
+    /// The user chose that himself.
+    #[serde(default)]
+    pub hall_chosen: bool,
+    #[serde(default)]
+    pub less_motion: bool,
 }
 
 fn normal() -> f32 {
@@ -147,8 +158,17 @@ impl Theme {
 }
 
 impl Settings {
+    pub fn look(&self) -> crate::icons::pal::Look {
+        use crate::icons::pal::Look;
+        match self.theme {
+            _ if self.hall => Look::Hall,
+            Theme::Ocean => Look::Ocean,
+            Theme::Classic => Look::Classic,
+        }
+    }
+
     pub fn ocean(&self) -> bool {
-        self.theme == Theme::Ocean
+        self.theme == Theme::Ocean && !self.hall
     }
 }
 
@@ -213,6 +233,10 @@ impl Default for Settings {
             text_size: normal(),
             folded: Vec::new(),
             theme: Theme::Classic,
+            hall: false,
+            hall_detail: None,
+            hall_chosen: false,
+            less_motion: false,
         }
     }
 }

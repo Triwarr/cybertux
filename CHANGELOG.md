@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.0 (24 December 2026)
+
+**Welcome to the Future** (View → Welcome to the Future)
+- CyberTux in a live 3D datacenter that still runs, years after everyone left. On the left are the
+  folders on your computer, on the right those of the server, and every cartridge in the racks is
+  one of your files.
+- **Every transfer is a machine**: a picker takes the cartridge out of its rack, a carrier drives it
+  through the gate, and another picker puts it away. How far it is, is how far your file is. Orange
+  means it stopped, amber that it waits for your answer.
+- **Everything still works**: the lists, menus and shortcuts you know are there on panes of glass.
+  Click a rack to fly to it, click again to open it, or drag files onto a rack.
+- **Only real numbers**: speed second by second, the queue, the time left and what happened. What
+  isn't known isn't shown.
+- **Graphs that appear by themselves** once you've transferred some files: kinds, sizes, records,
+  the busiest hour, and names that belong together. Click a part and those files light up. The list
+  behind it stays on your computer and goes with *Clear History*.
+- **Zoom** with the wheel, drag to move, drag with the right button to turn. Double-click the floor
+  to see everything again.
+- **From a still picture to everything on**: CyberTux measures what your computer can do and
+  chooses a level of detail. The *Hall* menu has a slider, and a switch for less motion.
+
+**Also new**
+- A [user guide](https://github.com/Triwarr/cybertux/blob/main/docs/GUIDE.md).
+
 ## 0.8.0 (24 December 2026)
 
 **Never overwrite by accident**

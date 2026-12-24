@@ -1,6 +1,7 @@
 //! Small widgets, and how things are shown: sizes, dates, names.
 
 use super::*;
+use icons::pal::Look;
 
 /// A Windows-ribbon-style toolbar button: big icon above a small label.
 /// A label ending in " ▾" gets a drop-down caret instead.
@@ -32,18 +33,28 @@ pub(super) fn tool_button(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: b
     resp
 }
 
+/// The little arrow of something that opens a menu. Drawn, since not every computer has a letter for it.
+pub(super) fn caret(ui: &egui::Ui, x: f32, y: f32, col: Color32) {
+    icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(x, y), Vec2::splat(11.0)), Icon::Caret, col);
+}
+
+/// Behind a list: nothing, when it's on glass.
+pub(super) fn list_bg(usual: Color32) -> Color32 {
+    if icons::pal::look() == Look::Hall { Color32::TRANSPARENT } else { usual }
+}
+
 /// A question in front of everything else.
 pub(super) fn modal(id: Id) -> Modal {
     let m = Modal::new(id);
-    if !icons::pal::is_future() {
+    if icons::pal::look() == Look::Classic {
         return m;
     }
     let shadow = egui::Shadow { offset: [0, 8], blur: 30, spread: 0, color: Color32::from_black_alpha(60) };
     m.frame(egui::Frame::new().fill(bg()).corner_radius(24).inner_margin(22).shadow(shadow)).backdrop_color(Color32::from_black_alpha(60))
 }
 
-pub(super) fn apply_style(ctx: &egui::Context, pref: store::Appearance, future: bool) {
-    icons::pal::set_future(future);
+pub(super) fn apply_style(ctx: &egui::Context, pref: store::Appearance, look: Look) {
+    icons::pal::set_look(look);
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         let dark = theme == egui::Theme::Dark;
         icons::pal::set_dark(dark);
@@ -77,12 +88,16 @@ pub(super) fn apply_style(ctx: &egui::Context, pref: store::Appearance, future: 
             s.spacing.interact_size.y = 24.0;
             // File-manager behaviour: clicks on rows select rows, not label text.
             s.interaction.selectable_labels = false;
-            if future {
-                super::future::look::style(s, &super::future::look::Pal::new(dark));
+            match look {
+                Look::Classic => {}
+                Look::Ocean => super::future::look::style(s, &super::future::look::Pal::new(dark)),
+                Look::Hall => super::warehouse::style(s),
             }
         });
     }
     ctx.set_theme(match pref {
+        // It's night in there.
+        _ if look == Look::Hall => egui::ThemePreference::Dark,
         store::Appearance::System => egui::ThemePreference::System,
         store::Appearance::Light => egui::ThemePreference::Light,
         store::Appearance::Dark => egui::ThemePreference::Dark,

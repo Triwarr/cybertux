@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "cybertux"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1053,6 +1053,7 @@ dependencies = [
  "icu_normalizer",
  "image",
  "keyring",
+ "libloading",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

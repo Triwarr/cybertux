@@ -94,6 +94,8 @@ release is built automatically by GitHub from the source code in this repository
 
 <p align="center"><img src="docs/screenshots/light-menu.png" width="700" alt="Right-click menu"></p>
 
+**[Read the user guide](docs/GUIDE.md)** for everything else, step by step.
+
 ## What it can do
 
 **Transfers**
@@ -140,6 +142,9 @@ release is built automatically by GitHub from the source code in this repository
   Keyring on Linux, Credential Manager on Windows, Keychain on macOS), never in plain text.
 - Light and dark mode, following your system or set by hand (View → Appearance), and larger or
   smaller text.
+- **Welcome to the Future**: your files in a live 3D datacenter, where every transfer is a machine
+  carrying a cartridge from your rack to the server's. With real numbers, and graphs of what you
+  transferred ([more about it](docs/GUIDE.md#welcome-to-the-future)).
 - **Themes**: Classic, or **Ocean**, a completely different layout with your computer on one shore
   and the server on the other (View → Appearance → Themes).
 

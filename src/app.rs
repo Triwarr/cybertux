@@ -19,6 +19,7 @@ mod tabs;
 mod terminal;
 mod unfinished_ui;
 mod update_ui;
+mod warehouse;
 mod widgets;
 mod windows;
 
@@ -120,6 +121,10 @@ enum Event {
     MovedHere(String, Vec<(PathBuf, PathBuf)>),
     /// What's in folders on this computer, and the newest files.
     Inside(HashMap<String, Vec<future::look::Kind>>),
+    /// For the warehouse: the files in folders on this computer, and in one on a server.
+    InsideHere(Vec<(PathBuf, warehouse::Inside)>),
+    InsideThere(SharedRemote, String, warehouse::Inside),
+    FreeSpace(PathBuf, Option<u64>),
     Fresh(Vec<LocalEntry>),
     /// The permissions of an item were changed, or not.
     ModeSet { id: u64, mode: Option<u32> },
@@ -540,6 +545,11 @@ enum Action {
     /// Choose another folder on this computer.
     LocalPick,
     SetTheme(store::Theme),
+    /// "Welcome to the Future": into the warehouse, or out of it.
+    SetHall(bool),
+    HallDetail(u8),
+    HallMeasure,
+    LessMotion(bool),
     LocalSelectAll,
     ToggleHidden,
     /// Go on with transfers from last time.
@@ -687,6 +697,7 @@ pub struct CyberTuxApp {
     watches: Vec<sync::Watch>,
     questions: std::collections::VecDeque<crate::transfers::Question>,
     future: future::Future,
+    hall: warehouse::Warehouse,
     /// Items are being dragged out of the window.
     out: Option<out::Out>,
     /// What the next change on a server is called, and how it can be put back.
@@ -700,8 +711,8 @@ impl CyberTuxApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle, open: Option<String>) -> Self {
         let (tx, rx) = mpsc::channel();
         let settings = store::load_settings();
-        apply_style(&cc.egui_ctx, settings.appearance, settings.ocean());
-        future::look::install_fonts(&cc.egui_ctx, settings.ocean());
+        apply_style(&cc.egui_ctx, settings.appearance, settings.look());
+        future::look::install_fonts(&cc.egui_ctx, settings.look() != Look::Classic);
         cc.egui_ctx.set_zoom_factor(settings.text_size.clamp(*store::TEXT_SIZES.start(), *store::TEXT_SIZES.end()));
         limits::UPLOAD.set(settings.limit_up);
         limits::DOWNLOAD.set(settings.limit_down);
@@ -812,6 +823,7 @@ impl CyberTuxApp {
             watches: Vec::new(),
             questions: Default::default(),
             future: future::Future::new(),
+            hall: warehouse::Warehouse::new(),
             out: None,
             undo_next: None,
             updates: Updates::default(),
@@ -821,7 +833,7 @@ impl CyberTuxApp {
         app.check_at_start();
         #[cfg(target_os = "macos")]
         crate::mac::started(&cc.egui_ctx);
-        app.future.on = app.settings.ocean();
+        app.future.on = app.settings.look() != Look::Classic;
         if app.two_sides() {
             app.local_go(app.local.dir.clone());
         }
@@ -973,7 +985,7 @@ impl CyberTuxApp {
 
     /// The files on this computer are shown too.
     fn two_sides(&self) -> bool {
-        self.settings.local_pane || self.settings.ocean()
+        self.settings.local_pane || self.settings.ocean() || self.settings.hall
     }
 
     fn tell(&mut self, p: Problem) {
@@ -1341,6 +1353,7 @@ impl CyberTuxApp {
 
     fn refresh(&mut self) {
         if let Some(s) = &self.session {
+            self.hall.changed_there(&s.remote);
             let d = s.target();
             if let Some(q) = s.search.as_ref().map(|f| f.query.clone()) {
                 self.start_search(q);
@@ -1752,6 +1765,7 @@ impl CyberTuxApp {
                             self.status = format!("{shown} {}", if shown == 1 { "File" } else { "Files" });
                         }
                         self.future_listed();
+                        self.hall_listed();
                     }
                     Err(e) => {
                         // Undo the back/forward change of a navigation that failed.
@@ -1784,6 +1798,9 @@ impl CyberTuxApp {
                 self.note_told(text, String::new(), future::look::Kind::of(&name), false, Some(future::Undo::Moved(pairs)), None);
             }
             Event::Inside(m) => self.future_inside(m),
+            Event::InsideHere(v) => self.hall.inside_here(v),
+            Event::InsideThere(r, dir, i) => self.hall.inside_there(&r, dir, i),
+            Event::FreeSpace(dir, n) => self.hall.free_space(dir, n),
             Event::Fresh(v) => self.future_fresh(v),
             Event::MoveDone { remote, result, moved, dest, from_clip } => {
                 if !moved.is_empty() {
@@ -1836,9 +1853,14 @@ impl CyberTuxApp {
             Event::TransferDone { remote, noun, result, skipped, changed, local, made, source, id } => {
                 if let Some(t) = self.queue.items.iter().find(|t| t.id == id).cloned() {
                     self.told_transfer(&t);
+                    self.note_moved(&t);
+                }
+                if changed.is_some() {
+                    self.hall.changed_there(&remote);
                 }
                 if let Some(from) = source {
                     // Moved from another server: it has changed too.
+                    self.hall.changed_there(&from);
                     match self.tab_with(&from) {
                         Some(i) => self.with_tab(i, |me| {
                             if me.session.as_ref().is_some_and(|s| !s.loading && s.search.is_none()) {
@@ -2287,6 +2309,8 @@ impl CyberTuxApp {
                 let ids: Vec<Uuid> = self.history.drain(..).map(|h| h.id).collect();
                 self.forget_secrets(ids.into_iter());
                 let _ = store::save_history(&self.history);
+                crate::moved::clear();
+                self.hall.moved.clear();
             }
             Action::SetView(v) => {
                 self.view = if self.view == v && v != View::Browser && self.session.is_some() { View::Browser } else { v };
@@ -2326,6 +2350,13 @@ impl CyberTuxApp {
             Action::LocalPaste => self.paste_local(),
             Action::LocalMove(files, to) => self.local_move(files, to),
             Action::SetTheme(t) => self.set_theme(t),
+            Action::SetHall(on) => self.set_hall(on),
+            Action::HallDetail(d) => self.set_hall_detail(d),
+            Action::HallMeasure => {
+                (self.settings.hall_detail, self.settings.hall_chosen) = (None, false);
+                self.save_settings();
+            }
+            Action::LessMotion(on) => self.set_less_motion(on),
             Action::LocalPick => {
                 let (send, start) = (self.send(), self.local.dir.clone());
                 std::thread::spawn(move || {
@@ -2844,7 +2875,14 @@ impl eframe::App for CyberTuxApp {
             self.keyboard(ctx, &mut acts);
             self.note_picked(ctx);
             self.desktop_drops(ctx, frame);
-            self.classic_ui(ui, &mut acts);
+            if !self.settings.hall {
+                self.hall_left(frame);
+            }
+            if self.settings.hall {
+                self.warehouse_ui(ui, frame, &mut acts);
+            } else {
+                self.classic_ui(ui, &mut acts);
+            }
         }
         self.drag_outside(ctx, frame);
         self.dialogs(ctx, &mut acts);

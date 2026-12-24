@@ -204,7 +204,7 @@ impl CyberTuxApp {
         }
     }
 
-    pub(super) fn put_back(&mut self, id: u64) {
+    pub(in crate::app) fn put_back(&mut self, id: u64) {
         let Some(t) = self.future.told.iter_mut().find(|t| t.id == id) else { return };
         let Some(undo) = t.undo.take() else { return };
         let was = std::mem::take(&mut t.text);

@@ -110,6 +110,10 @@ impl CyberTuxApp {
                         if ui.checkbox(&mut two, "Show local files next to the server (two panes)").changed() {
                             self.pending_actions.push(Action::ToggleLocal);
                         }
+                        let mut hall = s.hall;
+                        if ui.checkbox(&mut hall, "Welcome to the Future: your files in a live 3D datacenter").changed() {
+                            self.pending_actions.push(Action::SetHall(hall));
+                        }
                         ui.horizontal(|ui| {
                             ui.label("Theme");
                             for t in store::Theme::ALL {
@@ -188,9 +192,10 @@ impl CyberTuxApp {
 
     /// Make changed settings work.
     pub(super) fn use_settings(&mut self) {
-        apply_style(&self.ctx, self.settings.appearance, self.settings.ocean());
-        if self.future.on != self.settings.ocean() {
-            self.future.on = self.settings.ocean();
+        let look = self.settings.look();
+        apply_style(&self.ctx, self.settings.appearance, look);
+        if self.future.on != (look != Look::Classic) {
+            self.future.on = look != Look::Classic;
             future::look::install_fonts(&self.ctx, self.future.on);
         }
         self.ctx.set_zoom_factor(self.settings.text_size.clamp(*store::TEXT_SIZES.start(), *store::TEXT_SIZES.end()));

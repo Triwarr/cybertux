@@ -24,17 +24,17 @@ pub(super) struct LocalPane {
     /// Sorted and filtered; None when it has to be rebuilt.
     shown: Option<Arc<Vec<LocalEntry>>>,
     shown_hidden: bool,
-    selected: Arc<HashSet<PathBuf>>,
+    pub(super) selected: Arc<HashSet<PathBuf>>,
     /// The item where selecting several started, and the last one used.
-    anchor: Option<PathBuf>,
-    cursor: Option<PathBuf>,
+    pub(super) anchor: Option<PathBuf>,
+    pub(super) cursor: Option<PathBuf>,
     /// Row to scroll to.
-    reveal: Option<usize>,
+    pub(super) reveal: Option<usize>,
     pub sort: SortCol,
     pub asc: bool,
     gen: u64,
     /// Folder being opened.
-    going: Option<PathBuf>,
+    pub(super) going: Option<PathBuf>,
     /// It has to be read once more after that.
     again: bool,
     /// When the folder last changed, to notice changes made by other programs.
@@ -51,7 +51,7 @@ pub(super) struct LocalPane {
     pub places: Option<Vec<(String, PathBuf)>>,
     /// Area of the pane, and its folder rows: places to drop downloads.
     pub rect: egui::Rect,
-    targets: Vec<(egui::Rect, PathBuf)>,
+    pub(super) targets: Vec<(egui::Rect, PathBuf)>,
     /// Folder that would receive a drop.
     pub hover: Option<PathBuf>,
     /// Items being dragged from here.
@@ -129,6 +129,13 @@ impl LocalPane {
     }
 
     /// What's selected, which is then no longer selected.
+    /// Select one item, and scroll to it.
+    pub fn pick(&mut self, p: PathBuf) {
+        self.reveal = self.shown.as_ref().and_then(|v| v.iter().position(|e| e.path == p));
+        self.selected = Arc::new(HashSet::from([p.clone()]));
+        (self.anchor, self.cursor) = (Some(p.clone()), Some(p));
+    }
+
     pub fn take_selection(&mut self) -> Option<Vec<LocalEntry>> {
         if self.selected.is_empty() {
             return None;
@@ -427,50 +434,53 @@ impl CyberTuxApp {
     pub(super) fn local_pane(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         let hidden = self.settings.show_hidden;
         egui::Panel::top("local_bar").frame(egui::Frame::new().fill(bg()).inner_margin(egui::Margin::symmetric(6, 4))).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let p = icons::icon_button(ui, Icon::Home, false, true, "Folders and drives on this computer");
-                if p.clicked() {
-                    self.find_places();
-                }
-                egui::Popup::menu(&p).show(|ui| {
-                    ui.set_min_width(160.0);
-                    let Some(places) = &self.local.places else {
-                        ui.spinner();
-                        return;
-                    };
-                    for (name, path) in places {
-                        if ui.button(name).on_hover_text(path.display().to_string()).clicked() {
-                            acts.push(Action::LocalGo(path.clone()));
-                        }
-                    }
-                });
-                if icons::icon_button(ui, Icon::Up, false, self.local.dir.parent().is_some(), "Enclosing Folder").clicked() {
-                    acts.push(Action::LocalUp);
-                    self.local_active = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icons::icon_button(ui, Icon::Refresh, false, true, "Refresh").clicked() {
-                        acts.push(Action::LocalRefresh);
-                    }
-                    let r = ui.add(TextEdit::singleline(&mut self.local.text).id(Id::unique("local_path")).desired_width(ui.available_width() - 6.0));
-                    if r.lost_focus() {
-                        if ui.input(|i| key(i, Key::Enter)) {
-                            acts.push(Action::LocalGo(typed_path(&self.local.dir, &self.local.text)));
-                        } else {
-                            self.local.text = self.local.dir.display().to_string();
-                        }
-                    }
-                    if r.gained_focus() {
-                        self.local_active = true;
-                    }
-                });
-            });
+            ui.horizontal(|ui| self.local_bar(ui, acts));
         });
         egui::CentralPanel::default().frame(egui::Frame::new().fill(bg())).show(ui, |ui| self.local_list(ui, acts, hidden));
     }
 
+    /// The path, and ways to go elsewhere.
+    pub(super) fn local_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+        let p = icons::icon_button(ui, Icon::Home, false, true, "Folders and drives on this computer");
+        if p.clicked() {
+            self.find_places();
+        }
+        egui::Popup::menu(&p).show(|ui| {
+            ui.set_min_width(160.0);
+            let Some(places) = &self.local.places else {
+                ui.spinner();
+                return;
+            };
+            for (name, path) in places {
+                if ui.button(name).on_hover_text(path.display().to_string()).clicked() {
+                    acts.push(Action::LocalGo(path.clone()));
+                }
+            }
+        });
+        if icons::icon_button(ui, Icon::Up, false, self.local.dir.parent().is_some(), "Enclosing Folder").clicked() {
+            acts.push(Action::LocalUp);
+            self.local_active = true;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icons::icon_button(ui, Icon::Refresh, false, true, "Refresh").clicked() {
+                acts.push(Action::LocalRefresh);
+            }
+            let r = ui.add(TextEdit::singleline(&mut self.local.text).id(Id::unique("local_path")).desired_width(ui.available_width() - 6.0));
+            if r.lost_focus() {
+                if ui.input(|i| key(i, Key::Enter)) {
+                    acts.push(Action::LocalGo(typed_path(&self.local.dir, &self.local.text)));
+                } else {
+                    self.local.text = self.local.dir.display().to_string();
+                }
+            }
+            if r.gained_focus() {
+                self.local_active = true;
+            }
+        });
+    }
+
     /// Where uploads from this side go: the folder shown on the server's side.
-    fn upload_dir(&self) -> Option<String> {
+    pub(super) fn upload_dir(&self) -> Option<String> {
         self.session.as_ref().filter(|s| self.browsing() && !(s.bm.protocol.is_cloud() && s.cwd == "/")).map(|s| s.cwd.clone())
     }
 
@@ -645,8 +655,8 @@ impl CyberTuxApp {
         let names: Vec<String> = items.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let what = count_label(&names.iter().map(|s| s.as_str()).collect::<Vec<_>>());
         let target = match (&self.session, pos) {
-            (Some(s), Some(p)) if self.view == View::Browser && self.remote_rect.contains(p) => {
-                let folder = self.drop_targets.iter().find(|(r, _)| r.contains(p)).map(|(_, d)| d.clone());
+            (Some(s), Some(p)) if self.view == View::Browser && (self.remote_rect.contains(p) || self.hall.over_server().is_some()) => {
+                let folder = self.hall.over_server().or_else(|| self.drop_targets.iter().find(|(r, _)| r.contains(p)).map(|(_, d)| d.clone()));
                 // Files can't be put next to the buckets of cloud storage.
                 folder.or_else(|| (!(s.bm.protocol.is_cloud() && s.cwd == "/")).then(|| s.cwd.clone()))
             }

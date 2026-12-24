@@ -23,6 +23,7 @@ mod limits;
 mod mac;
 mod mime;
 mod model;
+mod moved;
 mod names;
 mod net;
 mod objects;

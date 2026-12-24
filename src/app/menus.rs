@@ -149,9 +149,16 @@ impl CyberTuxApp {
                     ui.close();
                 }
                 let mut two = self.settings.local_pane;
-                if ui.checkbox(&mut two, "Show Local Files (Two Panes)").on_hover_text("Shows the files on this computer next to those on the server").changed() {
+                if !self.settings.hall && ui.checkbox(&mut two, "Show Local Files (Two Panes)").on_hover_text("Shows the files on this computer next to those on the server").changed() {
                     acts.push(Action::ToggleLocal);
                     ui.close();
+                }
+                if self.settings.hall {
+                    if ui.button("Leave the Datacenter").clicked() {
+                        acts.push(Action::SetHall(false));
+                    }
+                } else if ui.button("Welcome to the Future").on_hover_text("Your files in a live 3D datacenter. You can always come back.").clicked() {
+                    acts.push(Action::SetHall(true));
                 }
                 ui.menu_button("Text Size", |ui| {
                     if item(ui, true, "Larger", "Ctrl+Plus") {
@@ -236,7 +243,7 @@ impl CyberTuxApp {
                     if item(ui, true, "Show History", "") {
                         acts.push(Action::SetView(View::History));
                     }
-                    if item(ui, !self.history.is_empty(), "Clear History", "") {
+                    if item(ui, !self.history.is_empty() || !self.hall.moved.is_empty(), "Clear History", "") {
                         acts.push(Action::ClearHistory);
                     }
                 });

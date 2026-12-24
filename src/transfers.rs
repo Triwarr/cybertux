@@ -295,6 +295,19 @@ struct Meter {
 /// Finished files and folders, with the size and date a file had.
 pub type Finished = HashMap<String, (u64, i64)>;
 
+/// One file that was transferred.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MovedFile {
+    /// Its path within the transfer.
+    pub name: String,
+    pub bytes: u64,
+    /// How long it took. None: part of it was there already, so that says nothing.
+    pub secs: Option<f32>,
+}
+
+/// More files than this of one transfer aren't kept for the statistics.
+const MOVED: usize = 5000;
+
 pub struct Transfer {
     pub id: u64,
     pub job: Job,
@@ -326,6 +339,10 @@ pub struct Transfer {
     remarks: Mutex<Vec<String>>,
     /// Synchronized files whose state on both sides still has to be remembered.
     learned: Mutex<Vec<Learned>>,
+    /// Files that went over the line, for the statistics.
+    moved_files: Mutex<Vec<MovedFile>>,
+    /// Questions that were asked: waiting for an answer isn't transferring.
+    asked: AtomicUsize,
     /// Where a downloaded file went (it may have got another name).
     saved_as: Mutex<Option<PathBuf>>,
     meter: Mutex<Meter>,
@@ -336,6 +353,9 @@ pub struct Transfer {
 impl Transfer {
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
+    }
+    pub fn take_moved_files(&self) -> Vec<MovedFile> {
+        std::mem::take(&mut *self.moved_files.lock().unwrap())
     }
     pub fn is_active(&self) -> bool {
         matches!(self.status(), Status::Queued | Status::Running)
@@ -554,6 +574,8 @@ impl Queue {
             remarks: Mutex::default(),
             learned: Mutex::default(),
             saved_as: Mutex::default(),
+            moved_files: Mutex::default(),
+            asked: AtomicUsize::new(0),
             meter: Mutex::new(Meter::default()),
             on_done: Mutex::new(req.on_done),
         });
@@ -816,11 +838,13 @@ async fn run(remote: &SharedRemote, t: &Arc<Transfer>, how: How, again: bool) ->
                 let ctx = &ctx;
                 running.push(async move {
                     let prog = Arc::new(Progress::part_of(&ctx.t.progress));
+                    let (began, asked) = (Instant::now(), ctx.t.asked.load(Ordering::Relaxed));
                     let r = ctx.step(s, &prog).await;
-                    (s, counts, prog, r)
+                    let took = (asked == ctx.t.asked.load(Ordering::Relaxed)).then(|| began.elapsed().as_secs_f32());
+                    (s, counts, prog, r, took)
                 });
             }
-            let Some((s, counts, prog, r)) = running.next().await else { break };
+            let Some((s, counts, prog, r, took)) = running.next().await else { break };
             if let Some(k) = prog.partial.lock().unwrap().take() {
                 t.partials.lock().unwrap().insert(k);
             }
@@ -829,6 +853,12 @@ async fn run(remote: &SharedRemote, t: &Arc<Transfer>, how: How, again: bool) ->
                     t.done.lock().unwrap().insert(s.key.clone(), (s.size, s.date));
                     if counts {
                         t.files_done.fetch_add(1, Ordering::Relaxed);
+                        let left_out = t.skipped.lock().unwrap().contains_key(&s.key);
+                        let mut all = t.moved_files.lock().unwrap();
+                        if !left_out && all.len() < MOVED {
+                            let whole = prog.skipped.load(Ordering::Relaxed) == 0;
+                            all.push(MovedFile { name: s.name.clone(), bytes: s.size, secs: took.filter(|_| whole) });
+                        }
                     }
                     if t.learned.lock().unwrap().len() >= 200 {
                         remember(remote, t).await;
@@ -1461,6 +1491,7 @@ impl Ctx<'_> {
             return Ok(m);
         }
         let Some(asker) = &a.asker else { return Ok(OverwriteMode::Rename) };
+        self.t.asked.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.t.set_note(Some(format!("“{}” exists already. What should happen?", s.name)));
         let Asked { key, name, folder, there, new, on_server } = q;
