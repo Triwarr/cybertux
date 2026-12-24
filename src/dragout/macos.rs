@@ -236,7 +236,9 @@ mod tests {
             let provider = NSFilePromiseProvider::initWithFileType_delegate(NSFilePromiseProvider::alloc(), &NSString::from_str("public.data"), ProtocolObject::from_ref(&*p));
             let d = done.clone();
             let block = RcBlock::new(move |_: *mut NSError| d.store(true, Ordering::Relaxed));
-            p.write(&provider, &NSURL::fileURLWithPath(&NSString::from_str(&dir.join(name).to_string_lossy())), &block);
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.join(name).to_string_lossy()));
+            // SAFETY: as Finder calls it.
+            let _: () = unsafe { msg_send![&*p, filePromiseProvider: &*provider, writePromiseToURL: &*url, completionHandler: &*block] };
         }
         // One folder for both, and Finder hears of it when a file is there.
         assert_eq!(got.lock().unwrap().len(), 1);
