@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/icons/cybertux-256.png" width="128" alt="CyberTux icon">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/screenshots/header-still.png">
+    <img src="docs/screenshots/header.webp" width="1280" alt="CyberTux at work: a file is dragged to a server, read and changed with Quick View, compared with someone else's version, and a folder is synchronized. In light and dark.">
+  </picture>
 </p>
 
 <h1 align="center">CyberTux</h1>
