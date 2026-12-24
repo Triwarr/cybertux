@@ -168,6 +168,8 @@ the server.
 
 ## Welcome to the Future
 
+![Three machines carry files through the hall, between the lists and graphs](screenshots/datacenter.webp)
+
 **View → Welcome to the Future** puts your files in a live 3D datacenter. Your computer is on the
 left, the server on the right. Each rack is a folder and each cartridge a file. If there are more than
 fit, it says *many more*; the lists on the glass always have all of them.
