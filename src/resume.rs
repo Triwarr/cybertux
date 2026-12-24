@@ -145,7 +145,12 @@ fn running_dir() -> PathBuf {
     crate::store::cache_dir().join("running")
 }
 
-fn alive(owner: &str) -> bool {
+/// Identifies this window.
+pub fn me() -> &'static str {
+    &ME.0
+}
+
+pub fn alive(owner: &str) -> bool {
     if owner == ME.0 {
         return true;
     }

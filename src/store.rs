@@ -20,6 +20,10 @@ pub struct Settings {
     /// What to do when a file already exists at the destination.
     #[serde(default)]
     pub overwrite: OverwriteMode,
+    /// These settings know "Ask". Before 0.8.0 everything was overwritten unless the user chose
+    /// something else, so that wasn't a choice.
+    #[serde(default)]
+    pub asks: bool,
     /// Light / dark theme.
     #[serde(default)]
     pub appearance: Appearance,
@@ -58,7 +62,24 @@ pub struct Settings {
     pub check_updates: bool,
     #[serde(default)]
     pub skip_update: String,
+    /// The program for editing files. Empty: the one that belongs to the file.
+    #[serde(default)]
+    pub editor: String,
+    /// How large everything is shown.
+    #[serde(default = "normal")]
+    pub text_size: f32,
+    /// Folders in the list of bookmarks that are closed.
+    #[serde(default)]
+    pub folded: Vec<String>,
+    #[serde(default)]
+    pub theme: Theme,
 }
+
+fn normal() -> f32 {
+    1.0
+}
+
+pub const TEXT_SIZES: std::ops::RangeInclusive<f32> = 0.7..=2.0;
 
 fn yes() -> bool {
     true
@@ -98,6 +119,39 @@ pub enum Appearance {
     Dark,
 }
 
+/// What the whole window looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    Classic,
+    /// Two shores, with files crossing from one to the other.
+    Ocean,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 2] = [Theme::Classic, Theme::Ocean];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Classic => "Classic",
+            Theme::Ocean => "Ocean",
+        }
+    }
+
+    pub fn note(self) -> &'static str {
+        match self {
+            Theme::Classic => "The layout you know from Cyberduck",
+            Theme::Ocean => "Your files on one shore, the server on the other",
+        }
+    }
+}
+
+impl Settings {
+    pub fn ocean(&self) -> bool {
+        self.theme == Theme::Ocean
+    }
+}
+
 impl Appearance {
     pub fn label(self) -> &'static str {
         match self {
@@ -110,7 +164,9 @@ impl Appearance {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum OverwriteMode {
+    /// Ask for each file, showing both.
     #[default]
+    Ask,
     Overwrite,
     Skip,
     Rename,
@@ -119,6 +175,7 @@ pub enum OverwriteMode {
 impl OverwriteMode {
     pub fn label(self) -> &'static str {
         match self {
+            OverwriteMode::Ask => "Ask",
             OverwriteMode::Overwrite => "Overwrite",
             OverwriteMode::Skip => "Skip",
             OverwriteMode::Rename => "Keep both (rename)",
@@ -136,7 +193,8 @@ impl Default for Settings {
             max_parallel_transfers: 3,
             show_hidden: false,
             confirm_delete: true,
-            overwrite: OverwriteMode::Overwrite,
+            overwrite: OverwriteMode::Ask,
+            asks: true,
             appearance: Appearance::System,
             keep_dates: true,
             open_transfers: true,
@@ -151,6 +209,10 @@ impl Default for Settings {
             sync: Vec::new(),
             check_updates: true,
             skip_update: String::new(),
+            editor: String::new(),
+            text_size: normal(),
+            folded: Vec::new(),
+            theme: Theme::Classic,
         }
     }
 }
@@ -253,11 +315,16 @@ pub fn save_bookmarks(list: &[Bookmark]) -> Result<()> {
 }
 
 pub fn load_settings() -> Settings {
-    load_json(settings_path()).unwrap_or_default()
+    read_settings().or_else(|| load_json(settings_path()).map(asking)).unwrap_or_default()
+}
+
+fn asking(s: Settings) -> Settings {
+    let overwrite = if !s.asks && s.overwrite == OverwriteMode::Overwrite { OverwriteMode::Ask } else { s.overwrite };
+    Settings { overwrite, asks: true, ..s }
 }
 
 pub fn read_settings() -> Option<Settings> {
-    read_json(settings_path())
+    read_json(settings_path()).map(asking)
 }
 
 pub fn save_settings(s: &Settings) -> Result<()> {
@@ -306,7 +373,12 @@ pub fn get_secret(id: Uuid) -> Option<String> {
 pub fn set_secret(id: Uuid, secret: &str) -> Result<(), String> {
     entry(id)
         .and_then(|e| e.set_password(secret))
-        .map_err(|e| format!("Could not save to {KEYRING}: {e}"))
+        .map_err(|e| match e {
+            keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
+                format!("The password wasn't saved: {KEYRING} isn't available{}", if cfg!(target_os = "linux") { " (is GNOME Keyring or KWallet running?)" } else { "" })
+            }
+            e => format!("The password wasn't saved in {KEYRING}: {e}"),
+        })
 }
 
 pub fn delete_secret(id: Uuid) {

@@ -23,6 +23,58 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// A file as it's shown when asking about it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Looks {
+    pub size: Option<u64>,
+    pub modified: Option<i64>,
+}
+
+/// A file with this name exists already: what should happen?
+pub struct Question {
+    pub name: String,
+    /// The folder it's in.
+    pub folder: String,
+    /// The one that exists is on the server.
+    pub on_server: bool,
+    pub there: Looks,
+    pub new: Looks,
+    /// More files can follow, so "do this for all" makes sense.
+    pub more: bool,
+    pub transfer: Arc<Transfer>,
+    pub answer: tokio::sync::oneshot::Sender<Answer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answer {
+    /// Never `Ask`.
+    pub mode: OverwriteMode,
+    pub all: bool,
+}
+
+/// Shows a question to the user.
+pub type Asker = Arc<dyn Fn(Question) + Send + Sync>;
+
+/// What the user answered. Transfers that were started together share this, so "do this for
+/// all" is about all of them.
+#[derive(Default)]
+pub struct Answers {
+    /// None: nobody can be asked.
+    asker: Option<Asker>,
+    /// How many transfers share this.
+    transfers: usize,
+    given: Mutex<HashMap<String, OverwriteMode>>,
+    all: Mutex<Option<OverwriteMode>>,
+    /// One question at a time.
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl Answers {
+    pub fn new(asker: Asker, transfers: usize) -> Arc<Answers> {
+        Arc::new(Answers { asker: Some(asker), transfers, ..Default::default() })
+    }
+}
+
 /// Transfer tasks that haven't finished yet (including cleanup after being stopped).
 /// On quit, the process waits briefly for this to reach zero after the window closes.
 pub static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -53,8 +105,42 @@ pub enum Job {
     Upload { local: PathBuf, remote_dir: String, exact: Option<String>, numbered: bool },
     /// Copy files and folders to another place on the same server.
     Copy(Arc<CopyJob>),
+    /// Copy files and folders from another server.
+    Relay(Arc<RelayJob>),
     /// Carry out a list of changes made by Synchronize.
     Sync(Arc<SyncJob>),
+}
+
+/// Copying from one server to another. Each file is kept on this computer for a moment.
+pub struct RelayJob {
+    pub from: SharedRemote,
+    /// How the server it comes from is called.
+    pub from_name: String,
+    pub items: Vec<RemoteEntry>,
+    /// The folder on the other server.
+    pub dest: String,
+    /// Delete the originals when everything has arrived.
+    pub cut: bool,
+    /// Where the files are on the way. Another attempt uses what's there already.
+    temp: PathBuf,
+}
+
+impl std::fmt::Debug for RelayJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} items from {} to {}", self.items.len(), self.from_name, self.dest)
+    }
+}
+
+impl RelayJob {
+    pub fn new(from: SharedRemote, from_name: String, items: Vec<RemoteEntry>, dest: String, cut: bool) -> RelayJob {
+        RelayJob { from, from_name, items, dest, cut, temp: copy::copies_dir().join(uuid::Uuid::new_v4().to_string()) }
+    }
+}
+
+impl Drop for RelayJob {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.temp);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -99,7 +185,7 @@ impl Job {
         match self {
             Job::Upload { .. } => Kind::Upload,
             Job::Download { .. } => Kind::Download,
-            Job::Copy(_) => Kind::Copy,
+            Job::Copy(_) | Job::Relay(_) => Kind::Copy,
             Job::Sync(_) => Kind::Sync,
         }
     }
@@ -112,11 +198,19 @@ impl Job {
             Kind::Sync => "Synchronization",
         }
     }
+    /// What's copied, between servers or on one.
+    pub fn items(&self) -> &[RemoteEntry] {
+        match self {
+            Job::Copy(c) => &c.items,
+            Job::Relay(c) => &c.items,
+            _ => &[],
+        }
+    }
     pub fn label(&self) -> String {
         match self {
             Job::Download { remote, .. } => file_name(remote),
             Job::Upload { local, .. } => files::name_of(local),
-            Job::Copy(c) => match &c.items[..] {
+            Job::Copy(_) | Job::Relay(_) => match self.items() {
                 [one] => one.name.clone(),
                 many => format!("{} items", many.len()),
             },
@@ -140,6 +234,13 @@ impl Job {
                 ([one], None) => format!("{}  to  {}", one.path, c.dest),
                 (many, _) => format!("{}  to  {}", many.first().map(|e| parent_path(&e.path)).unwrap_or_default(), c.dest),
             },
+            Job::Relay(c) => {
+                let from = match &c.items[..] {
+                    [one] => one.path.clone(),
+                    many => many.first().map(|e| parent_path(&e.path)).unwrap_or_default(),
+                };
+                format!("{}: {from}  to  {}", c.from_name, c.dest)
+            }
             Job::Sync(s) => format!("{}  with  {}", s.local.display(), s.remote),
         }
     }
@@ -149,6 +250,7 @@ impl Job {
             Job::Download { remote, .. } => parent_path(remote),
             Job::Upload { remote_dir, exact, .. } => exact.as_ref().map(|e| parent_path(e)).unwrap_or_else(|| remote_dir.clone()),
             Job::Copy(c) => c.dest.clone(),
+            Job::Relay(c) => c.dest.clone(),
             Job::Sync(s) => s.remote.clone(),
         }
     }
@@ -156,7 +258,7 @@ impl Job {
     pub fn changes_remote(&self) -> bool {
         match self {
             Job::Download { .. } => false,
-            Job::Upload { .. } | Job::Copy(_) => true,
+            Job::Upload { .. } | Job::Copy(_) | Job::Relay(_) => true,
             Job::Sync(s) => s.items.iter().any(|i| i.act.changes_remote()),
         }
     }
@@ -164,7 +266,7 @@ impl Job {
     pub fn local_dir(&self) -> Option<PathBuf> {
         match self {
             Job::Download { local_dir, exact, .. } => Some(exact.as_ref().and_then(|e| e.parent()).unwrap_or(local_dir).to_path_buf()),
-            Job::Upload { .. } | Job::Copy(_) => None,
+            Job::Upload { .. } | Job::Copy(_) | Job::Relay(_) => None,
             Job::Sync(s) => s.items.iter().any(|i| !i.act.changes_remote()).then(|| s.local.clone()),
         }
     }
@@ -198,6 +300,7 @@ pub struct Transfer {
     pub job: Job,
     /// "If file exists", and whether copies keep their date: Resume does the same.
     pub overwrite: OverwriteMode,
+    pub answers: Arc<Answers>,
     pub keep_dates: bool,
     /// The connection this transfer belongs to (retries reuse it).
     pub remote: SharedRemote,
@@ -270,7 +373,16 @@ impl Transfer {
     }
     /// Bytes that are where they should be now, without those of files that were left out.
     pub fn moved(&self) -> u64 {
-        self.progress.done.load(Ordering::Relaxed).saturating_sub(self.skipped.lock().unwrap().values().sum())
+        self.progress.done.load(Ordering::Relaxed).saturating_sub(self.skipped.lock().unwrap().values().sum()) / self.times()
+    }
+    /// How often a file goes over the line.
+    fn times(&self) -> u64 {
+        if matches!(self.job, Job::Relay(_)) { 2 } else { 1 }
+    }
+    /// Bytes that are done, and all of them (0: not known yet).
+    pub fn bytes(&self) -> (u64, u64) {
+        let p = &self.progress;
+        (p.done.load(Ordering::Relaxed) / self.times(), p.total.load(Ordering::Relaxed) / self.times())
     }
     /// Stop. One that hasn't started yet is stopped at once.
     pub fn stop(&self) {
@@ -283,7 +395,7 @@ impl Transfer {
 
     /// Current speed in bytes per second; for a finished transfer the average.
     pub fn speed(&self) -> f64 {
-        let moved = self.progress.done.load(Ordering::Relaxed).saturating_sub(self.progress.skipped.load(Ordering::Relaxed));
+        let moved = self.progress.done.load(Ordering::Relaxed).saturating_sub(self.progress.skipped.load(Ordering::Relaxed)) / self.times();
         if let (Some(s), Some(e)) = (*self.started.lock().unwrap(), *self.finished.lock().unwrap()) {
             return moved as f64 / e.duration_since(s).as_secs_f64().max(0.001);
         }
@@ -306,7 +418,8 @@ impl Transfer {
     /// Seconds left at the current speed.
     pub fn time_left(&self) -> Option<u64> {
         let rate = self.speed();
-        let left = self.progress.total.load(Ordering::Relaxed).saturating_sub(self.progress.done.load(Ordering::Relaxed));
+        let (done, total) = self.bytes();
+        let left = total.saturating_sub(done);
         (rate > 1.0 && left > 0 && self.status() == Status::Running).then(|| (left as f64 / rate).ceil() as u64)
     }
 
@@ -326,6 +439,7 @@ pub struct Request {
     pub remote: SharedRemote,
     pub job: Job,
     pub overwrite: OverwriteMode,
+    pub answers: Arc<Answers>,
     /// Copies get the modification date of the original.
     pub keep_dates: bool,
     /// Upload to a temporary name first.
@@ -422,6 +536,7 @@ impl Queue {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             job: req.job,
             overwrite: req.overwrite,
+            answers: req.answers,
             keep_dates: req.keep_dates,
             remote: req.remote,
             progress: Arc::new(Progress::default()),
@@ -447,7 +562,7 @@ impl Queue {
         let how = How {
             overwrite: if matches!(t.job, Job::Sync(_)) {
                 OverwriteMode::Overwrite
-            } else if numbered && req.overwrite == OverwriteMode::Overwrite {
+            } else if numbered && matches!(req.overwrite, OverwriteMode::Overwrite | OverwriteMode::Ask) {
                 OverwriteMode::Rename
             } else {
                 req.overwrite
@@ -622,6 +737,10 @@ enum What {
     Copy { from: Box<RemoteEntry>, to: String, named: bool },
     TrashLocal { path: PathBuf, is_dir: bool, only: Expect },
     RemoveRemote { path: String, is_dir: bool, only: Expect },
+    /// From another server.
+    Relay { from: Box<RemoteEntry>, to: String },
+    /// Cut, and pasted on another server: the original can go. `key`: the copy.
+    RemoveSource { from: Box<RemoteEntry>, key: String },
 }
 
 #[derive(Default)]
@@ -671,7 +790,8 @@ async fn run(remote: &SharedRemote, t: &Arc<Transfer>, how: How, again: bool) ->
 
     // Servers handle several files at once over one SSH or HTTP connection; with FTP each
     // would need its own login.
-    let width = if matches!(**remote, Remote::Ftp(_)) { 1 } else { 4 };
+    let one = matches!(**remote, Remote::Ftp(_)) || matches!(&t.job, Job::Relay(r) if matches!(*r.from, Remote::Ftp(_)));
+    let width = if one { 1 } else { 4 };
     for (steps, width) in [(&work.early, 1), (&work.dirs, 1), (&work.files, width), (&work.deletes, 1)] {
         let deleting = std::ptr::eq(steps, &work.deletes);
         if deleting && !steps.is_empty() && !problems.is_empty() {
@@ -889,6 +1009,7 @@ async fn plan(remote: &SharedRemote, t: &Transfer, again: bool) -> Result<Work> 
             }
         }
         Job::Copy(c) => plan_copy(remote, t, c, &mut w).await?,
+        Job::Relay(c) => plan_relay(t, c, again, &mut w).await?,
         Job::Sync(s) => plan_sync(s, &mut w),
     }
     Ok(w)
@@ -1028,12 +1149,72 @@ async fn plan_copy(remote: &SharedRemote, t: &Transfer, c: &CopyJob, w: &mut Wor
     Ok(())
 }
 
+/// Like an upload, of what's on another server.
+async fn plan_relay(t: &Transfer, c: &RelayJob, again: bool, w: &mut Work) -> Result<()> {
+    w.many = c.items.len() > 1 || c.items.iter().any(|e| e.is_dir);
+    let source = guard(&t.progress, STALL, c.from.fresh(again)).await.with_context(|| format!("The connection to {}", c.from_name))?;
+    let mut links = 0;
+    let mut folders = Vec::new();
+    let add = |w: &mut Work, e: RemoteEntry, name: String, to: String| {
+        let key = file_key(&e.path);
+        if c.cut {
+            w.deletes.push(Step { key: format!("x:{}", e.path), name: name.clone(), size: 0, date: 0, what: What::RemoveSource { from: Box::new(e.clone()), key: key.clone() } });
+        }
+        w.files.push(Step { key, name, size: e.size.unwrap_or(0) * 2, date: e.modified.unwrap_or(0), what: What::Relay { from: Box::new(e), to } });
+    };
+    for e in &c.items {
+        let to = join_path(&c.dest, &e.name);
+        if has_odd_name(&e.path) {
+            w.problems.push(format!("{}: an item with a name like that can't be used here", e.name));
+        } else if e.is_dir && e.is_link {
+            links += 1;
+        } else if !e.is_dir {
+            add(w, e.clone(), e.name.clone(), to);
+        } else {
+            let f = look_through(&source, t, &e.path).await?;
+            w.problems.extend(f.problems);
+            links += f.links;
+            for d in f.dirs {
+                let rel = sync::rel_to(&e.path, &d);
+                let (path, name) = if rel.is_empty() { (to.clone(), e.name.clone()) } else { (join_path(&to, &rel), format!("{}/{rel}", e.name)) };
+                w.dirs.push(Step { key: dir_key(&d), name: name.clone(), size: 0, date: 0, what: What::MkRemote(path) });
+                if c.cut {
+                    let from = RemoteEntry { path: d.clone(), ..e.clone() };
+                    folders.push(Step { key: format!("x:{d}"), name, size: 0, date: 0, what: What::RemoveSource { from: Box::new(from), key: dir_key(&d) } });
+                }
+            }
+            for f in f.files {
+                let rel = sync::rel_to(&e.path, &f.path);
+                add(w, f, format!("{}/{rel}", e.name), join_path(&to, &rel));
+            }
+        }
+    }
+    // What's inside a folder goes first.
+    folders.reverse();
+    w.deletes.extend(folders);
+    w.remark = skipped_links(links);
+    if w.files.is_empty() && w.dirs.is_empty() && w.problems.is_empty() && links > 0 {
+        bail!("Linked folders can't be copied");
+    }
+    Ok(())
+}
+
 fn get(e: RemoteEntry, to: PathBuf, name: String, over: Expect) -> Step {
     Step { key: file_key(&e.path), name, size: e.size.unwrap_or(0), date: e.modified.unwrap_or(0), what: What::Get { from: Box::new(e), to, over } }
 }
 
 fn skipped_links(n: usize) -> Option<String> {
     (n > 0).then(|| format!("skipped {n} linked folder{}", if n == 1 { "" } else { "s" }))
+}
+
+/// A question before it's put to the user.
+struct Asked {
+    key: String,
+    name: String,
+    folder: String,
+    there: Looks,
+    new: Looks,
+    on_server: bool,
 }
 
 struct Ctx<'a> {
@@ -1106,6 +1287,26 @@ impl Ctx<'_> {
                 }
                 Ok(())
             }
+            What::Relay { from, to } => self.relay(s, from, to, prog).await,
+            What::RemoveSource { from, key } => {
+                let Job::Relay(c) = &self.t.job else { return Ok(()) };
+                let source = self.ask(c.from.fresh(false)).await?;
+                if from.is_dir {
+                    // Files that were left out may still be in there.
+                    return match self.ask(source.remove_dir_if_empty(&from.path)).await {
+                        Err(e) if !is_connection_error(&e) && matches!(self.ask(source.stat(&from.path)).await, Ok(None)) => Ok(()),
+                        r => r.map(|_| ()),
+                    };
+                }
+                if self.t.skipped.lock().unwrap().contains_key(key) {
+                    return Ok(());
+                }
+                let Some(now) = self.ask(source.version(&from.path)).await? else { return Ok(()) };
+                if !now.same(&Version::of(from)) {
+                    bail!("it changed on {} after copying, so it was left there", c.from_name);
+                }
+                self.ask(source.delete(&from.path, false, false)).await
+            }
             What::TrashLocal { path, is_dir, only } => {
                 if let (Expect::Local(size, date), false) = (only, *is_dir) {
                     if files::in_use(path) && !download::unchanged(path, *size, *date) {
@@ -1151,6 +1352,10 @@ impl Ctx<'_> {
     async fn get(&self, s: &Step, from: &RemoteEntry, to: &Path, over: &Expect, prog: &Arc<Progress>) -> Result<()> {
         use download::There;
         let first = self.t.picked.lock().unwrap().get(&*to.to_string_lossy()).map(PathBuf::from);
+        let mode = match over {
+            Expect::Setting if self.how.overwrite == OverwriteMode::Ask => self.ask_local(s, from, to, first.is_some()).await?,
+            _ => self.how.overwrite,
+        };
         let claim = |p: &Path| claims::claim(&p.to_string_lossy(), self.t.id);
         let (mut there, mut target) = match over {
             Expect::Local(size, date) => {
@@ -1159,7 +1364,7 @@ impl Ctx<'_> {
                 }
                 (There::Only(*size, *date), to.to_path_buf())
             }
-            Expect::Setting if self.how.overwrite == OverwriteMode::Overwrite => (There::Replace, to.to_path_buf()),
+            Expect::Setting if mode == OverwriteMode::Overwrite => (There::Replace, to.to_path_buf()),
             _ => (There::Keep, first.clone().unwrap_or_else(|| to.to_path_buf())),
         };
         if there == There::Replace && claims::spelled_differently(&to.to_string_lossy()) && !listed(to) && files::in_use(to) {
@@ -1168,14 +1373,14 @@ impl Ctx<'_> {
         }
         let free = claim(&target);
         if there == There::Keep && (!free || files::in_use(&target) || (self.numbered() && first.is_none())) {
-            match self.next_local(to, over) {
+            match self.next_local(to, over, mode) {
                 Ok(Some(p)) => target = p,
                 Ok(None) => return self.skip(s, prog),
                 Err(e) => return Err(e),
             }
         }
         let failed = Mutex::new(None);
-        let pick = |_| self.next_local(to, over).unwrap_or_else(|e| {
+        let pick = |_| self.next_local(to, over, mode).unwrap_or_else(|e| {
             *failed.lock().unwrap() = Some(e);
             None
         });
@@ -1196,16 +1401,94 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// If the file exists, ask what to do. If it doesn't, one that appears after all is kept.
+    async fn ask_local(&self, s: &Step, from: &RemoteEntry, to: &Path, picked: bool) -> Result<OverwriteMode> {
+        if picked || self.numbered() || !files::in_use(to) || claims::spelled_differently(&to.to_string_lossy()) && !listed(to) {
+            return Ok(OverwriteMode::Rename);
+        }
+        let md = std::fs::metadata(to).ok();
+        let q = Asked {
+            key: to.to_string_lossy().into_owned(),
+            name: files::name_of(to),
+            folder: to.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+            there: Looks { size: md.as_ref().map(|m| m.len()), modified: md.as_ref().and_then(resume::mtime) },
+            new: Looks { size: from.size, modified: from.modified },
+            on_server: false,
+        };
+        self.answer(s, q).await
+    }
+
+    async fn ask_remote(&self, s: &Step, to: &str, picked: bool) -> Result<OverwriteMode> {
+        // A file that's being continued is ours.
+        if picked || self.numbered() || self.t.begun.lock().unwrap().contains(to) {
+            return Ok(OverwriteMode::Rename);
+        }
+        let known = match self.known(to).await? {
+            Known::Exists(e) => Some(e),
+            Known::New => None,
+            Known::Nothing => match self.ask(self.remote.stat(to)).await {
+                Ok(e) => e,
+                Err(e) if is_connection_error(&e) || self.t.progress.cancelled() => return Err(e),
+                // Then nothing is replaced, whatever is there.
+                Err(_) => None,
+            },
+        };
+        let Some(e) = known else { return Ok(OverwriteMode::Rename) };
+        let q = Asked {
+            key: self.there(to),
+            name: file_name(to),
+            folder: parent_path(to),
+            there: Looks { size: e.size, modified: e.modified },
+            new: Looks { size: Some(s.size), modified: Some(s.date).filter(|d| *d != 0) },
+            on_server: true,
+        };
+        self.answer(s, q).await
+    }
+
+    /// The user's answer. It stays the same when the transfer is tried again.
+    async fn answer(&self, s: &Step, q: Asked) -> Result<OverwriteMode> {
+        let a = &self.t.answers;
+        let known = || a.given.lock().unwrap().get(&q.key).copied().or(*a.all.lock().unwrap());
+        if let Some(m) = known() {
+            return Ok(m);
+        }
+        let turn = tokio::select! {
+            t = a.turn.lock() => t,
+            _ = stopped(&self.t.progress) => bail!("Cancelled"),
+        };
+        // It may have been answered for all of them while this one was waiting.
+        if let Some(m) = known() {
+            return Ok(m);
+        }
+        let Some(asker) = &a.asker else { return Ok(OverwriteMode::Rename) };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.t.set_note(Some(format!("“{}” exists already. What should happen?", s.name)));
+        let Asked { key, name, folder, there, new, on_server } = q;
+        asker(Question { name, folder, on_server, there, new, more: self.many || a.transfers > 1, transfer: self.t.clone(), answer: tx });
+        let got = tokio::select! {
+            r = rx => r.map_err(|_| anyhow!("Cancelled")),
+            _ = stopped(&self.t.progress) => Err(anyhow!("Cancelled")),
+        };
+        self.t.set_note(None);
+        let got = got?;
+        a.given.lock().unwrap().insert(key, got.mode);
+        if got.all {
+            *a.all.lock().unwrap() = Some(got.mode);
+        }
+        drop(turn);
+        Ok(got.mode)
+    }
+
     fn numbered(&self) -> bool {
         !self.many && matches!(self.t.job, Job::Download { numbered: true, .. } | Job::Upload { numbered: true, .. })
     }
 
     /// Another name for a download whose own is in use. None: skip it.
-    fn next_local(&self, to: &Path, over: &Expect) -> Result<Option<PathBuf>> {
+    fn next_local(&self, to: &Path, over: &Expect, mode: OverwriteMode) -> Result<Option<PathBuf>> {
         if matches!(over, Expect::Nothing) {
             bail!("{CHANGED_HERE}");
         }
-        if self.how.overwrite == OverwriteMode::Skip {
+        if mode == OverwriteMode::Skip {
             return Ok(None);
         }
         let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1213,6 +1496,56 @@ impl Ctx<'_> {
         let p = (1..).map(|i| to.with_file_name(numbered(&name, i))).find(free).unwrap();
         self.t.picked.lock().unwrap().insert(to.to_string_lossy().into_owned(), p.to_string_lossy().into_owned());
         Ok(Some(p))
+    }
+
+    // ------------------------------------------------ from another server
+
+    async fn relay(&self, s: &Step, from: &RemoteEntry, to: &str, prog: &Arc<Progress>) -> Result<()> {
+        let Job::Relay(c) = &self.t.job else { bail!("Not a copy between servers") };
+        let real = Step { size: from.size.unwrap_or(0), ..s.clone() };
+        // Don't fetch what won't be used.
+        let picked = self.t.picked.lock().unwrap().contains_key(to);
+        let mode = if self.how.overwrite == OverwriteMode::Ask { self.ask_remote(&real, to, picked).await? } else { self.how.overwrite };
+        if mode == OverwriteMode::Skip {
+            let there = match self.known(to).await? {
+                Known::Exists(_) => true,
+                Known::New => false,
+                Known::Nothing => self.ask(self.remote.in_use(to)).await?,
+            };
+            if there {
+                return self.skip(s, prog);
+            }
+        }
+        // Named after the version, so it isn't mistaken when the file changes in between.
+        let mark = format!("{}|{:?}|{:?}", from.path, from.size, from.modified);
+        let mark: String = ring::digest::digest(&ring::digest::SHA256, mark.as_bytes()).as_ref().iter().take(16).map(|b| format!("{b:02x}")).collect();
+        let dir = c.temp.join(mark);
+        let tmp = dir.join(local_name(&from.name));
+        let done = std::fs::metadata(&tmp).ok().filter(|m| from.size.is_none_or(|s| s == m.len()));
+        if let Some(m) = done {
+            prog.skip(m.len());
+        } else {
+            std::fs::create_dir_all(&dir).with_context(|| format!("Cannot use {}", dir.display()))?;
+            #[cfg(unix)]
+            let _ = std::fs::set_permissions(&c.temp, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+            let source = self.ask(c.from.fresh(false)).await?;
+            let down = Progress::part_of(prog);
+            let d = Download { remote: &from.path, known: from.size.map(|_| Version::of(from)), to: tmp.clone(), there: download::There::Replace, opts: self.how.copy, pick: &|_| None };
+            let got = download::download(&source, d, &down).await;
+            if let Some(k) = down.partial.lock().unwrap().take() {
+                self.t.partials.lock().unwrap().insert(k);
+            }
+            got.with_context(|| format!("From {}", c.from_name))?;
+        }
+        let up = Arc::new(Progress::part_of(prog));
+        let sent = self.put(&real, &tmp, to, &Expect::Setting, &up).await;
+        if let Some(k) = up.partial.lock().unwrap().take() {
+            *prog.partial.lock().unwrap() = Some(k);
+        }
+        if sent.is_ok() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        sent
     }
 
     // ------------------------------------------------ uploads
@@ -1225,10 +1558,14 @@ impl Ctx<'_> {
             }
         }
         let first = self.t.picked.lock().unwrap().get(to).cloned();
+        let mode = match over {
+            Expect::Setting if self.how.overwrite == OverwriteMode::Ask => self.ask_remote(s, to, first.is_some()).await?,
+            _ => self.how.overwrite,
+        };
         let mut there = match over {
             Expect::Remote(e) => There::Only(e.clone()),
             Expect::Anything => There::Replace,
-            Expect::Setting if self.how.overwrite == OverwriteMode::Overwrite => There::Replace,
+            Expect::Setting if mode == OverwriteMode::Overwrite => There::Replace,
             _ => There::Keep,
         };
         let mut target = if matches!(there, There::Keep) { first.clone().unwrap_or_else(|| to.to_string()) } else { to.to_string() };
@@ -1241,12 +1578,12 @@ impl Ctx<'_> {
             known = Known::Nothing;
         }
         if matches!(there, There::Keep) && !begun && (!free || matches!(known, Known::Exists(_)) || (self.numbered() && first.is_none())) {
-            match self.other_remote(to, over).await? {
+            match self.other_remote(to, over, mode).await? {
                 Some(p) => (target, known) = (p, Known::New),
                 None => return self.skip(s, prog),
             }
         }
-        let pick = |_| -> futures::future::BoxFuture<'_, Result<Option<String>>> { Box::pin(self.other_remote(to, over)) };
+        let pick = |_| -> futures::future::BoxFuture<'_, Result<Option<String>>> { Box::pin(self.other_remote(to, over, mode)) };
         let up = Upload { local: from, to: target, known, there, opts: self.how.copy, pick: &pick, begun: &self.t.begun };
         let done = upload::upload(self.remote, up, prog).await?;
         let Some(to) = done.to else { return self.skip(s, prog) };
@@ -1283,11 +1620,11 @@ impl Ctx<'_> {
     }
 
     /// Another name for an upload whose own is in use. None: skip it.
-    async fn other_remote(&self, to: &str, over: &Expect) -> Result<Option<String>> {
+    async fn other_remote(&self, to: &str, over: &Expect, mode: OverwriteMode) -> Result<Option<String>> {
         if matches!(over, Expect::Nothing) {
             bail!("a file with this name has appeared on the server after comparing, so it was left alone");
         }
-        if self.how.overwrite == OverwriteMode::Skip {
+        if mode == OverwriteMode::Skip {
             return Ok(None);
         }
         self.next_remote(to).await.map(Some)

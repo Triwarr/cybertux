@@ -92,23 +92,7 @@ impl Conn {
     /// Connect and read the greeting. `tls`: start with TLS right away (port 990) or ask for
     /// it (AUTH TLS).
     pub async fn connect(host: &str, port: u16, tls: Option<(Tls, bool)>, names: Arc<Names>) -> Result<Conn> {
-        let addrs: Vec<SocketAddr> = match timeout(CONNECT, tokio::net::lookup_host((host, port))).await {
-            Err(_) => return Err(lost(format!("Looking up {host} timed out"))),
-            Ok(Err(e)) => return Err(lost(format!("Could not find the server {host}: {e}"))),
-            Ok(Ok(a)) => a.collect(),
-        };
-        let mut last = lost(format!("Could not find the server {host}"));
-        let mut found = None;
-        for a in addrs {
-            match tcp(a, "Connecting to").await {
-                Ok(s) => {
-                    found = Some((s, a.ip()));
-                    break;
-                }
-                Err(e) => last = e,
-            }
-        }
-        let Some((s, peer)) = found else { return Err(last) };
+        let (s, peer) = crate::net::dial(host, port, "FTP").await?;
         let implicit = matches!(&tls, Some((_, true)));
         let (tls, explicit) = match tls {
             Some((t, implicit)) => (Some(t), !implicit),

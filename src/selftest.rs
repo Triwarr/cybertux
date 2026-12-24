@@ -9,7 +9,7 @@ use crate::remote::{Progress, Remote, SharedRemote};
 use crate::resume::{mtime, system_time};
 use crate::store::OverwriteMode;
 use crate::sync::{self, Direction, Filter, Roots};
-use crate::transfers::{CopyJob, Job, Queue, Request, Status, SyncJob, Transfer};
+use crate::transfers::{Answer, Answers, Question, CopyJob, Job, Queue, RelayJob, Request, Status, SyncJob, Transfer};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,10 @@ pub async fn run(url: &str, secret: Option<String>, extra: &[(String, String)]) 
     let check_chmod = !extra.iter().any(|(k, v)| k == "nochmod" && v == "1");
     for (k, v) in extra {
         match k.as_str() {
-            "auth" => bm.ssh_auth = match v.as_str() { "key" => crate::model::SshAuth::PrivateKey, "agent" => crate::model::SshAuth::Agent, _ => crate::model::SshAuth::Password },
+            "jump" => bm.jump = v.clone(),
+            "jumppw" => crate::ssh::give(&crate::ssh::Extra::Jump(bm.jump.clone()), v.clone()),
+            "root" => bm.root = v == "1",
+            "auth" => bm.ssh_auth = match v.as_str() { "key" => crate::model::SshAuth::PrivateKey, "agent" => crate::model::SshAuth::Agent, "auto" => crate::model::SshAuth::Auto, _ => crate::model::SshAuth::Password },
             "key" => bm.key_path = v.clone(),
             "endpoint" => bm.host = v.clone(),
             "region" => bm.region = v.clone(),
@@ -33,17 +36,7 @@ pub async fn run(url: &str, secret: Option<String>, extra: &[(String, String)]) 
             _ => {}
         }
     }
-    let trusted = None;
-    let (remote, start) = match Remote::connect(&bm, secret.clone(), trusted).await {
-        Err(e) => match e.downcast_ref::<crate::sftp::HostKeyIssue>() {
-            Some(crate::sftp::HostKeyIssue::Unknown { key, fingerprint, .. }) => {
-                println!("host key {fingerprint} unknown -> trusting for test");
-                Remote::connect(&bm, secret, Some(key.clone())).await?
-            }
-            _ => return Err(e),
-        },
-        Ok(v) => v,
-    };
+    let (remote, start) = log_in(&bm, secret).await?;
     let remote: SharedRemote = Arc::new(remote);
     println!("connected, start dir = {start}");
     if start == "/" {
@@ -156,6 +149,18 @@ pub async fn run(url: &str, secret: Option<String>, extra: &[(String, String)]) 
     if let Some(mb) = extra.iter().find(|(k, _)| k == "bigcopy").and_then(|(_, v)| v.parse().ok()) {
         big_copy(&remote, &join_path(&base, "bigcopy"), &tmp.join("bigcopy"), mb).await?;
     }
+    let get = |n: &str| extra.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+    if let Some(url) = get("to") {
+        let mut bm = parse_quick_connect(&url).context("bad url")?;
+        bm.accept_invalid_certs = true;
+        if let Some(u) = get("touser") {
+            bm.username = u;
+        }
+        let (other, start) = log_in(&bm, get("topw")).await.context("the second server")?;
+        relay_test(&remote, &Arc::new(other), &join_path(&base, "relay"), &join_path(&start, "cybertux-relay"), &tmp.join("relay")).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        ensure!(std::fs::read_dir(crate::copy::copies_dir()).map(|d| d.count()).unwrap_or(0) == 0, "temporary files were left on this computer");
+    }
     let remote = remote.fresh(true).await?;
 
     remote.delete(&join_path(&base, "renamed.bin"), false, false).await.context("delete file")?;
@@ -170,12 +175,26 @@ pub async fn run(url: &str, secret: Option<String>, extra: &[(String, String)]) 
     Ok(())
 }
 
+async fn log_in(bm: &crate::model::Bookmark, secret: Option<String>) -> Result<(Remote, String)> {
+    match Remote::connect(bm, secret.clone(), None).await {
+        Err(e) => match e.downcast_ref::<crate::sftp::HostKeyIssue>() {
+            Some(crate::sftp::HostKeyIssue::Unknown { key, fingerprint, .. }) => {
+                println!("host key {fingerprint} unknown -> trusting for test");
+                Remote::connect(bm, secret, Some(key.clone())).await
+            }
+            _ => Err(e),
+        },
+        ok => ok,
+    }
+}
+
 // ---------------------------------------------------------------- transfer engine, sync, watching
 
 /// Runs jobs through the real transfer queue.
 struct Bench<'a> {
     remote: &'a SharedRemote,
     queue: Mutex<Queue>,
+    answers: Mutex<Arc<Answers>>,
 }
 
 impl Bench<'_> {
@@ -184,6 +203,7 @@ impl Bench<'_> {
             remote: self.remote.clone(),
             job,
             overwrite,
+            answers: self.answers.lock().unwrap().clone(),
             keep_dates: true,
             temp: true,
             retries: 2,
@@ -306,7 +326,7 @@ async fn engine(remote: &SharedRemote, base: &str, tmp: &Path) -> Result<()> {
     let _ = std::fs::remove_dir_all(tmp);
     std::fs::create_dir_all(tmp)?;
     remote.mkdir(base).await?;
-    let b = Bench { remote, queue: Mutex::new(Queue::new(3)) };
+    let b = Bench { remote, queue: Mutex::new(Queue::new(3)), answers: Default::default() };
     let resumes_uploads = matches!(**remote, Remote::Sftp(_) | Remote::Ftp(_));
     let old = 1_600_000_000; // September 2020
     const BIG: usize = 6_000_000;
@@ -440,6 +460,8 @@ async fn engine(remote: &SharedRemote, base: &str, tmp: &Path) -> Result<()> {
     ensure!(back.join("tree/deep/other (1).txt").is_file(), "skip: a new file was skipped too");
     println!("keep both / skip ok");
 
+    ask_test(&b, base, tmp, old).await?;
+
     // A folder with a file that can't be read: the rest still goes through, and it says so.
     #[cfg(unix)]
     {
@@ -460,6 +482,81 @@ async fn engine(remote: &SharedRemote, base: &str, tmp: &Path) -> Result<()> {
     sync_tests(&b, &join_path(base, "synced"), &tmp.join("synced"), old).await?;
     stale_test(&b, &join_path(base, "stale"), &tmp.join("stale"), old).await?;
     watch_test(&b, &join_path(base, "watched"), &tmp.join("watched")).await?;
+    Ok(())
+}
+
+/// "Ask" when files exist: each file gets its own answer, or one for all of them.
+async fn ask_test(b: &Bench<'_>, base: &str, tmp: &Path, old: i64) -> Result<()> {
+    let (here, back) = (tmp.join("asked"), tmp.join("asked back"));
+    let there = join_path(base, "asked");
+    let names = ["a.txt", "b.txt", "c.txt", "new.txt"];
+    let fill = |dir: &Path, text: &str, n: usize| names[..n].iter().try_for_each(|n| write(&dir.join(n), format!("{text} {n}").as_bytes(), old));
+    let up = || Job::Upload { local: here.clone(), remote_dir: base.into(), exact: None, numbered: false };
+    let down = || Job::Download { remote: there.clone(), is_dir: true, local_dir: back.clone(), exact: None, known: None, numbered: false };
+    let asked: Arc<Mutex<Vec<String>>> = Default::default();
+    let asker = |all: Option<OverwriteMode>| {
+        let asked = asked.clone();
+        asked.lock().unwrap().clear();
+        *b.answers.lock().unwrap() = Answers::new(
+            Arc::new(move |q: Question| {
+                asked.lock().unwrap().push(q.name.clone());
+                assert!(q.there.size.is_some() && q.new.size.is_some() && q.more, "{:?} {:?}", q.there, q.new);
+                let mode = all.unwrap_or(match q.name.as_str() {
+                    "a.txt" => OverwriteMode::Overwrite,
+                    "b.txt" => OverwriteMode::Skip,
+                    _ => OverwriteMode::Rename,
+                });
+                let _ = q.answer.send(Answer { mode, all: all.is_some() });
+            }),
+            1,
+        );
+    };
+    let sorted = || {
+        let mut v = asked.lock().unwrap().clone();
+        v.sort();
+        v
+    };
+    fill(&here, "first", 3)?;
+    b.run(up()).await?;
+    fill(&here, "second", 4)?;
+    asker(None);
+    let t = b.start(up(), OverwriteMode::Ask, None);
+    ensure!(b.wait(&t).await == Status::Done, "asking: {:?}", t.status());
+    ensure!(sorted() == ["a.txt", "b.txt", "c.txt"], "asked about {:?}", sorted());
+    let read = |n: &str| { let (p, tmp) = (join_path(&there, n), tmp.to_path_buf()); async move { Ok::<_, anyhow::Error>(String::from_utf8(b.read(&p, &tmp).await?)?) } };
+    for (n, want) in [("a.txt", "second a.txt"), ("b.txt", "first b.txt"), ("c.txt", "first c.txt"), ("c (1).txt", "second c.txt"), ("new.txt", "second new.txt")] {
+        let got = read(n).await?;
+        ensure!(got == want, "asking: {n} on the server is “{got}”");
+    }
+    // One answer for all of them.
+    fill(&here, "third", 4)?;
+    asker(Some(OverwriteMode::Overwrite));
+    let t = b.start(up(), OverwriteMode::Ask, None);
+    ensure!(b.wait(&t).await == Status::Done && sorted().len() == 1, "for all: {:?}, asked about {:?}", t.status(), sorted());
+    ensure!(read("b.txt").await? == "third b.txt", "for all: b.txt wasn't replaced");
+    // Downloads.
+    fill(&back.join("asked"), "mine", 3)?;
+    asker(None);
+    let t = b.start(down(), OverwriteMode::Ask, None);
+    ensure!(b.wait(&t).await == Status::Done, "asking: {:?}", t.status());
+    ensure!(sorted() == ["a.txt", "b.txt", "c.txt"], "asked about {:?}", sorted());
+    let local = |n: &str| std::fs::read_to_string(back.join("asked").join(n)).with_context(|| n.to_string());
+    ensure!(local("a.txt")? == "third a.txt" && local("b.txt")? == "mine b.txt" && local("c.txt")? == "mine c.txt" && local("new.txt")? == "third new.txt", "asking: the wrong files were replaced");
+    ensure!(std::fs::read_dir(back.join("asked"))?.filter(|e| e.as_ref().is_ok_and(|e| e.file_name().to_string_lossy().starts_with("c ("))).count() == 2, "keep both: no second c.txt");
+    // Stop while it's waiting for the answer.
+    let kept: Arc<Mutex<Vec<Question>>> = Default::default();
+    let k = kept.clone();
+    *b.answers.lock().unwrap() = Answers::new(Arc::new(move |q| k.lock().unwrap().push(q)), 1);
+    let t = b.start(up(), OverwriteMode::Ask, None);
+    let t0 = Instant::now();
+    while kept.lock().unwrap().is_empty() && t0.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    t.stop();
+    ensure!(b.wait(&t).await == Status::Cancelled, "stopping at a question: {:?}", t.status());
+    ensure!(kept.lock().unwrap().iter().all(|q| q.answer.is_closed()) && !kept.lock().unwrap().is_empty(), "the question stays open");
+    *b.answers.lock().unwrap() = Default::default();
+    println!("ask before overwriting ok");
     Ok(())
 }
 
@@ -552,6 +649,73 @@ async fn copy_tests(b: &Bench<'_>, base: &str, tmp: &Path, names: &[String], old
 
 /// Files with the same name from different places, all at the same time: "Keep both" has to
 /// keep every one of them, and so does copying.
+/// Copying from one server to another, and moving.
+async fn relay_test(from: &SharedRemote, to: &SharedRemote, a: &str, z: &str, tmp: &Path) -> Result<()> {
+    let bench = |remote| Bench { remote, queue: Mutex::new(Queue::new(2)), answers: Default::default() };
+    let (here, there) = (bench(from), bench(to));
+    let old = 1_600_000_000;
+    let _ = to.delete(z, true, false).await;
+    from.mkdir(a).await?;
+    to.mkdir(z).await?;
+    let data = pattern(6_000_000, 33);
+    write(&tmp.join("set/film.bin"), &data, old)?;
+    write(&tmp.join("set/deep/er/näme #1.txt"), b"one", old)?;
+    write(&tmp.join("set/.hidden"), b"two", old)?;
+    std::fs::create_dir_all(tmp.join("set/empty"))?;
+    here.run(Job::Upload { local: tmp.join("set"), remote_dir: a.into(), exact: None, numbered: false }).await?;
+    let set = here.find(&join_path(a, "set")).await?.context("set missing")?;
+    let job = |items: Vec<RemoteEntry>, cut| Job::Relay(Arc::new(RelayJob::new(from.clone(), "the first server".into(), items, z.into(), cut)));
+    let check = || async {
+        let back = tmp.join("back");
+        let _ = std::fs::remove_dir_all(&back);
+        there.run(Job::Download { remote: join_path(z, "set"), is_dir: true, local_dir: back.clone(), exact: None, known: None, numbered: false }).await?;
+        ensure!(std::fs::read(back.join("set/film.bin"))? == data, "the film is different");
+        ensure!(std::fs::read(back.join("set/deep/er/näme #1.txt"))? == b"one" && std::fs::read(back.join("set/.hidden"))? == b"two", "small files are different");
+        ensure!(back.join("set/empty").is_dir(), "the empty folder is missing");
+        Ok(())
+    };
+    let t = there.run(job(vec![set.clone()], false)).await?;
+    ensure!(t.bytes() == (6_000_006, 6_000_006), "counted {:?}", t.bytes());
+    check().await?;
+    let film = there.find(&join_path(z, "set/film.bin")).await?.context("film missing")?;
+    if to.keeps_dates() && from.keeps_dates() {
+        ensure!(film.modified.is_some_and(|m| (m - old).abs() <= film.prec.max(2) as i64), "the date is {:?}", film.modified);
+    }
+    println!("copy to another server ok");
+    // Files that exist: skipping doesn't fetch them.
+    let t = there.start(job(vec![set.clone()], false), OverwriteMode::Skip, None);
+    ensure!(there.wait(&t).await == Status::Done && t.all_skipped() && t.moved() == 0, "skipping: {:?}, moved {}", t.status(), t.moved());
+    // Stop on the way here, and on the way there.
+    let film = here.find(&join_path(a, "set/film.bin")).await?.context("film missing")?;
+    for part in [4_000_000, 20_000_000] {
+        to.delete(&join_path(z, "set"), true, false).await?;
+        let t = there.stop_halfway(job(vec![film.clone()], false), part).await?;
+        ensure!(there.find(&join_path(z, "film.bin")).await?.is_none(), "a stopped copy has its name already");
+        there.resume(&t).await?;
+        ensure!(there.read(&join_path(z, "film.bin"), tmp).await? == data, "the resumed copy is different");
+        to.delete(&join_path(z, "film.bin"), false, false).await?;
+        to.mkdir(&join_path(z, "set")).await?;
+    }
+    println!("stopping and resuming a copy to another server ok");
+    // Moving: the originals go, but not those that were left out.
+    to.mkdir(&join_path(z, "set")).await.ok();
+    write(&tmp.join("film.bin"), b"mine", old)?;
+    there.run(Job::Upload { local: tmp.join("film.bin"), remote_dir: join_path(z, "set"), exact: None, numbered: false }).await?;
+    let t = there.start(job(vec![set.clone()], true), OverwriteMode::Skip, None);
+    ensure!(there.wait(&t).await == Status::Done, "moving: {:?}", t.status());
+    ensure!(there.read(&join_path(z, "set/film.bin"), tmp).await? == b"mine", "A FILE WAS REPLACED");
+    let left: Vec<String> = from.walk(&set.path).await?.into_iter().filter(|w| w.2.is_some()).map(|w| w.1).collect();
+    ensure!(left == ["film.bin"], "left on the first server: {left:?}");
+    there.run(job(vec![set.clone()], true)).await?;
+    ensure!(here.find(&set.path).await?.is_none(), "the moved folder is still there");
+    check().await?;
+    println!("move to another server ok");
+    drop(t);
+    to.delete(z, true, false).await?;
+    from.delete(a, true, false).await?;
+    Ok(())
+}
+
 async fn together_test(b: &Bench<'_>, there: &str, here: &Path, old: i64) -> Result<()> {
     let n = 6usize;
     let content = |i: usize| pattern(300_000 + i * 1000, 100 + i as u64);
@@ -636,7 +800,7 @@ async fn together_test(b: &Bench<'_>, there: &str, here: &Path, old: i64) -> Res
 async fn big_copy(remote: &SharedRemote, base: &str, tmp: &Path, mb: usize) -> Result<()> {
     std::fs::create_dir_all(tmp)?;
     remote.mkdir(base).await?;
-    let b = Bench { remote, queue: Mutex::new(Queue::new(3)) };
+    let b = Bench { remote, queue: Mutex::new(Queue::new(3)), answers: Default::default() };
     let data = pattern(mb * 1_000_000 + 12_345, 5);
     write(&tmp.join("huge.bin"), &data, 1_650_000_000)?;
     b.run(Job::Upload { local: tmp.join("huge.bin"), remote_dir: base.into(), exact: None, numbered: false }).await?;
@@ -664,7 +828,7 @@ async fn big_copy(remote: &SharedRemote, base: &str, tmp: &Path, mb: usize) -> R
 async fn drop_test(remote: &SharedRemote, base: &str, tmp: &Path) -> Result<()> {
     std::fs::create_dir_all(tmp)?;
     remote.mkdir(base).await?;
-    let b = Bench { remote, queue: Mutex::new(Queue::new(3)) };
+    let b = Bench { remote, queue: Mutex::new(Queue::new(3)), answers: Default::default() };
     let data = pattern(16_000_000, 9);
     write(&tmp.join("long.bin"), &data, 1_650_000_000)?;
     write(&tmp.join("set/a.bin"), &data[..4_000_000], 1_650_000_000)?;
@@ -718,7 +882,7 @@ async fn drop_test(remote: &SharedRemote, base: &str, tmp: &Path) -> Result<()> 
         println!("{what} survived ({:.0} s, {} bytes didn't have to be sent again)", t0.elapsed().as_secs_f64(), t.progress.skipped.load(Ordering::Relaxed));
     }
     let now = remote.fresh(true).await?;
-    let b = Bench { remote: &now, queue: Mutex::new(Queue::new(3)) };
+    let b = Bench { remote: &now, queue: Mutex::new(Queue::new(3)), answers: Default::default() };
     ensure!(b.read(&join_path(base, "long.bin"), tmp).await? == data, "content differs on the server");
     ensure!(std::fs::read(tmp.join("down/long.bin"))? == data, "content differs here");
     let mut all = Vec::new();
@@ -875,6 +1039,7 @@ async fn watch_test(b: &Bench<'_>, there: &str, here: &Path) -> Result<()> {
                 remote: remote.clone(),
                 job,
                 overwrite: OverwriteMode::Overwrite,
+                answers: Default::default(),
                 keep_dates: true,
                 temp: true,
                 retries: 1,

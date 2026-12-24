@@ -44,7 +44,7 @@ fn name(host: &str, port: u16) -> String {
 }
 
 /// `*` and `?`, as in file names.
-fn glob(p: &[u8], s: &[u8]) -> bool {
+pub fn glob(p: &[u8], s: &[u8]) -> bool {
     match p.split_first() {
         None => s.is_empty(),
         Some((b'*', rest)) => (0..=s.len()).any(|i| glob(rest, &s[i..])),

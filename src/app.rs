@@ -6,11 +6,18 @@ mod browser;
 mod changelog_ui;
 mod dialogs;
 mod edit;
+mod exists_ui;
+mod future;
+mod import_ui;
 mod local_pane;
 mod menus;
 mod nav;
+mod out;
 mod queue_ui;
 mod sync_ui;
+mod tabs;
+mod terminal;
+mod unfinished_ui;
 mod update_ui;
 mod widgets;
 mod windows;
@@ -24,12 +31,13 @@ use crate::remote::{subfolders, Remote, SharedRemote};
 use crate::sftp::HostKeyIssue;
 use crate::store::{self, OverwriteMode, Settings};
 use crate::sync;
-use crate::transfers::{CopyJob, Job, Kind, Notify, Queue, Request, Status, SyncJob, Transfer};
+use crate::transfers::{CopyJob, Job, Kind, Notify, Queue, RelayJob, Request, Status, SyncJob, Transfer};
 use changelog_ui::Changelog;
 use local_pane::{LocalEntry, LocalPane};
 use edit::{clean_old_copies, EditWatch};
 use nav::{name_field, Clip, Keys};
 use sync_ui::SyncDialog;
+use tabs::Tab;
 use update_ui::{News, Updates};
 use widgets::*;
 use windows::window_id;
@@ -70,6 +78,8 @@ enum Refusal {
     /// The private key needs a passphrase, or another one.
     Passphrase,
     HostKey(HostKeyIssue),
+    /// A password for something else than the server itself.
+    Extra(crate::ssh::NeedsPassword),
     Other,
 }
 
@@ -77,6 +87,7 @@ impl Refusal {
     fn of(e: &anyhow::Error) -> Refusal {
         match e.downcast_ref::<HostKeyIssue>() {
             Some(i) => Refusal::HostKey(i.clone()),
+            None if e.chain().any(|c| c.is::<crate::ssh::NeedsPassword>()) => Refusal::Extra(e.chain().find_map(|c| c.downcast_ref()).cloned().unwrap()),
             None if e.chain().any(|c| c.is::<crate::net::KeyLocked>()) => Refusal::Passphrase,
             None if crate::net::is_login_error(e) => Refusal::Login,
             None => Refusal::Other,
@@ -102,18 +113,25 @@ enum Event {
     ConnectFailed { gen: u64, bm: Bookmark, login: Login, error: Problem, why: Refusal },
     Listed { gen: u64, dir: String, result: Result<Vec<RemoteEntry>, Problem> },
     /// `was`: what was selected when it started.
-    OpDone { remote: SharedRemote, result: Result<String, Problem>, select: Vec<String>, was: Arc<HashSet<String>> },
+    OpDone { remote: SharedRemote, result: Result<String, Problem>, select: Vec<String>, was: Arc<HashSet<String>>, told: Option<(String, future::Undo)> },
+    /// These can't be put back after deleting them: ask.
+    AskDelete(SharedRemote, Vec<RemoteEntry>),
+    /// Files were moved on this computer: where to, and from.
+    MovedHere(String, Vec<(PathBuf, PathBuf)>),
+    /// What's in folders on this computer, and the newest files.
+    Inside(HashMap<String, Vec<future::look::Kind>>),
+    Fresh(Vec<LocalEntry>),
     /// The permissions of an item were changed, or not.
     ModeSet { id: u64, mode: Option<u32> },
-    MoveDone { remote: SharedRemote, result: Result<String, Problem>, moved: HashSet<String>, from_clip: bool },
+    MoveDone { remote: SharedRemote, result: Result<String, Problem>, moved: HashSet<String>, dest: String, from_clip: bool },
     /// `made`: new items to select, after making copies.
-    TransferDone { remote: SharedRemote, noun: &'static str, result: Status, skipped: bool, changed: Option<String>, local: Option<PathBuf>, made: Vec<String> },
+    TransferDone { remote: SharedRemote, noun: &'static str, result: Status, skipped: bool, changed: Option<String>, local: Option<PathBuf>, made: Vec<String>, source: Option<SharedRemote>, id: u64 },
     SignedUrl(Result<String, Problem>),
     EditReady { local: PathBuf, path: String, remote: SharedRemote, mtime: Option<SystemTime> },
     SearchFound { id: u64, items: Vec<RemoteEntry>, folders: usize },
     SearchDone { id: u64, note: Option<String>, error: Option<Problem> },
     SizeDone { id: u64, result: Result<FolderSize, String> },
-    LocalListed { gen: u64, dir: PathBuf, result: Result<(Vec<LocalEntry>, Option<SystemTime>), String> },
+    LocalListed { gen: u64, dir: PathBuf, result: Result<(Vec<LocalEntry>, local_pane::Stamp), String> },
     LocalDone { result: Result<String, String>, select: Option<PathBuf> },
     /// The local folder changed on disk, or not.
     LocalPolled { gen: u64, changed: bool },
@@ -125,11 +143,18 @@ enum Event {
     PickedDownloadDir(SharedRemote, PathBuf, Vec<RemoteEntry>),
     PickedDownloadFile(SharedRemote, PathBuf, RemoteEntry),
     PickedKey(PathBuf),
+    PickedEditor(PathBuf),
+    PickedLocal(PathBuf),
+    /// Items were dropped on another program.
+    TakenOut(SharedRemote, Vec<RemoteEntry>, PathBuf, crate::dragout::Outcome),
+    ImportFound(u64, Result<Vec<crate::import::Found>, String>),
     PickedSettingsDir(PathBuf),
     /// Something to show: in the status bar, or (true) as an error.
     Tell(String, bool),
     Update(u64, News),
     Changelog(u64, Result<String, String>),
+    /// A file exists already: what should happen?
+    Exists(crate::transfers::Question),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -304,12 +329,29 @@ struct PwPrompt {
     message: String,
     passphrase: bool,
     focused: bool,
+    /// It's for a server in between, or for sudo.
+    extra: Option<crate::ssh::Extra>,
+    save_extra: bool,
+    /// What to log in with on the server itself, once this is known.
+    login: Option<Login>,
+}
+
+/// What else gets the new permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inside {
+    No,
+    All,
+    Files,
+    Folders,
 }
 
 struct InfoDialog {
     id: u64,
     remote: SharedRemote,
+    /// The first of them.
     entry: RemoteEntry,
+    all: Vec<RemoteEntry>,
+    inside: Inside,
     mode: u32,
     octal: String,
     /// Changing the permissions is under way.
@@ -339,11 +381,13 @@ enum Dlg {
     LocalName,
     LocalDelete,
     Vanished,
+    Exists,
     Quit,
     Error,
     // Windows, which can be behind each other.
     Sync,
     Editor,
+    Import,
     Info,
     Prefs,
     About,
@@ -390,7 +434,24 @@ enum DropAt {
     Remote(String),
 }
 
+/// Items from a server that are being dragged.
+#[derive(Clone)]
+struct Dragged {
+    items: Arc<Vec<RemoteEntry>>,
+    remote: SharedRemote,
+    /// How the server is called.
+    from: String,
+}
+
 enum Action {
+    NewTab,
+    ShowTab(usize),
+    CloseTab(usize),
+    /// The next tab, or the one before.
+    TurnTab(bool),
+    SameInNewTab,
+    /// Copy items from another server into a folder on this one.
+    CopyFrom(Dragged, String, bool),
     /// Open another window.
     NewBrowser,
     OpenConnection,
@@ -413,7 +474,15 @@ enum Action {
     GotoFolder,
     Rename(RemoteEntry),
     Delete(Vec<RemoteEntry>),
-    Info(RemoteEntry),
+    /// Show what they are, and change their permissions.
+    Info(Vec<RemoteEntry>),
+    /// A terminal on the server, in this folder.
+    Terminal(String),
+    LocalTerminal(PathBuf),
+    /// Choose the program for editing files.
+    PickEditor,
+    /// Stop uploading a file (this copy) that's open in an editor.
+    StopEdit(PathBuf),
     Edit(RemoteEntry),
     CopyUrl(RemoteEntry),
     /// Copy a link that works without logging in, for this many seconds.
@@ -422,6 +491,8 @@ enum Action {
     EditBookmark(Uuid),
     DuplicateBookmark(Uuid),
     DeleteBookmark(Uuid),
+    /// Take over the sites of other programs.
+    Import,
     ClearHistory,
     SetView(View),
     ShowTransfers,
@@ -465,8 +536,14 @@ enum Action {
     LocalDelete(Vec<PathBuf>),
     LocalCopy(Vec<PathBuf>),
     LocalPaste,
+    LocalMove(Vec<PathBuf>, PathBuf),
+    /// Choose another folder on this computer.
+    LocalPick,
+    SetTheme(store::Theme),
     LocalSelectAll,
     ToggleHidden,
+    /// Go on with transfers from last time.
+    ResumeLeftovers(Vec<Uuid>),
     /// Resume (false) or Reload (true: start over) transfers.
     Retry(Vec<u64>, bool),
     RemoveTransfers(Vec<u64>),
@@ -475,6 +552,10 @@ enum Action {
 
 /// The list, what's selected, and the items that both have.
 type Selection = (Arc<Vec<RemoteEntry>>, Arc<HashSet<String>>, Arc<Vec<RemoteEntry>>);
+
+/// Unfinished transfers: id, finished files, whether it runs or failed; and those from last
+/// time.
+type Noted = (Vec<(u64, usize, bool, bool)>, usize);
 
 pub struct CyberTuxApp {
     rt: tokio::runtime::Handle,
@@ -489,12 +570,23 @@ pub struct CyberTuxApp {
     session_secrets: HashMap<Uuid, String>,
 
     view: View,
+    /// The tab in front, and all of them: see tabs.rs.
+    tab: usize,
+    tabs: Vec<Tab>,
+    /// Something is done with a tab that isn't really in front.
+    behind: bool,
+    /// Something is being dragged over this tab, since when.
+    tab_wait: Option<(usize, Instant)>,
+    title: String,
+
     session: Option<Session>,
     conn_gen: u64,
     connecting: Option<String>,
     quick: String,
     filter: String,
     bookmark_filter: String,
+    /// What's being typed in the path bar.
+    typed_path: Option<String>,
     sort: SortCol,
     sort_asc: bool,
     selected_bookmark: Option<Uuid>,
@@ -503,6 +595,7 @@ pub struct CyberTuxApp {
 
     connect_dlg: Option<ConnectDialog>,
     bm_editor: Option<BookmarkEditor>,
+    import_dlg: Option<import_ui::ImportDialog>,
     pw_prompt: Option<PwPrompt>,
     host_prompt: Option<(HostKeyIssue, Bookmark, Login)>,
     rename_dlg: Option<About<(RemoteEntry, String)>>,
@@ -519,13 +612,19 @@ pub struct CyberTuxApp {
     queue: Queue,
     transfers_open: bool,
     selected_transfers: HashSet<u64>,
+    /// Transfers from last time.
+    leftovers: Vec<unfinished_ui::Leftover>,
+    /// When unfinished transfers were written down, and which.
+    noted: (Instant, Noted),
+    /// Which server each connection belongs to.
+    servers: Vec<(std::sync::Weak<Remote>, Bookmark)>,
     edits: Vec<EditWatch>,
     last_edit_poll: Instant,
     pending_actions: Vec<Action>,
     /// What was cut or copied, for Paste.
     clipboard: Option<Clip>,
     /// Items being dragged inside the file list.
-    drag_items: Option<Arc<Vec<RemoteEntry>>>,
+    drag_items: Option<Dragged>,
     /// Folder the dragged items would be moved into.
     move_hover: Option<String>,
     /// The "Enclosing Folder" button, which also accepts drops (move to the parent folder).
@@ -586,6 +685,12 @@ pub struct CyberTuxApp {
     remote_rect: egui::Rect,
     sync_dlg: Option<SyncDialog>,
     watches: Vec<sync::Watch>,
+    questions: std::collections::VecDeque<crate::transfers::Question>,
+    future: future::Future,
+    /// Items are being dragged out of the window.
+    out: Option<out::Out>,
+    /// What the next change on a server is called, and how it can be put back.
+    undo_next: Option<(String, future::Undo)>,
     updates: Updates,
     changelog: Changelog,
 }
@@ -595,7 +700,9 @@ impl CyberTuxApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle, open: Option<String>) -> Self {
         let (tx, rx) = mpsc::channel();
         let settings = store::load_settings();
-        apply_style(&cc.egui_ctx, settings.appearance);
+        apply_style(&cc.egui_ctx, settings.appearance, settings.ocean());
+        future::look::install_fonts(&cc.egui_ctx, settings.ocean());
+        cc.egui_ctx.set_zoom_factor(settings.text_size.clamp(*store::TEXT_SIZES.start(), *store::TEXT_SIZES.end()));
         limits::UPLOAD.set(settings.limit_up);
         limits::DOWNLOAD.set(settings.limit_down);
         let local = LocalPane::new(&settings.local_dir);
@@ -628,12 +735,18 @@ impl CyberTuxApp {
             history,
             session_secrets: HashMap::new(),
             view,
+            tab: 0,
+            tabs: vec![Tab::new(0)],
+            behind: false,
+            tab_wait: None,
+            title: "CyberTux".into(),
             session: None,
             conn_gen: 0,
             connecting: None,
             quick: String::new(),
             filter: String::new(),
             bookmark_filter: String::new(),
+            typed_path: None,
             sort: SortCol::Name,
             sort_asc: true,
             selected_bookmark: None,
@@ -641,6 +754,7 @@ impl CyberTuxApp {
             error: None,
             connect_dlg: None,
             bm_editor: None,
+            import_dlg: None,
             pw_prompt: None,
             host_prompt: None,
             rename_dlg: None,
@@ -654,6 +768,9 @@ impl CyberTuxApp {
             about_open: false,
             transfers_open: false,
             selected_transfers: HashSet::new(),
+            leftovers: Vec::new(),
+            noted: (Instant::now(), Default::default()),
+            servers: Vec::new(),
             edits: Vec::new(),
             last_edit_poll: Instant::now(),
             pending_actions: open.into_iter().map(Action::QuickConnect).collect(),
@@ -693,13 +810,19 @@ impl CyberTuxApp {
             remote_rect: egui::Rect::NOTHING,
             sync_dlg: None,
             watches: Vec::new(),
+            questions: Default::default(),
+            future: future::Future::new(),
+            out: None,
+            undo_next: None,
             updates: Updates::default(),
             changelog: Changelog::default(),
         };
+        app.find_leftovers();
         app.check_at_start();
         #[cfg(target_os = "macos")]
         crate::mac::started(&cc.egui_ctx);
-        if app.settings.local_pane {
+        app.future.on = app.settings.ocean();
+        if app.two_sides() {
             app.local_go(app.local.dir.clone());
         }
         app
@@ -738,6 +861,7 @@ impl CyberTuxApp {
             (self.local.naming(), Dlg::LocalName),
             (self.local.delete.is_some(), Dlg::LocalDelete),
             (self.vanished().is_some(), Dlg::Vanished),
+            (!self.questions.is_empty(), Dlg::Exists),
             (self.quit_confirm, Dlg::Quit),
             (self.error.is_some(), Dlg::Error),
         ];
@@ -752,6 +876,7 @@ impl CyberTuxApp {
             (self.prefs_open, Dlg::Prefs),
             (self.info_dlg.is_some(), Dlg::Info),
             (self.bm_editor.is_some(), Dlg::Editor),
+            (self.import_dlg.is_some(), Dlg::Import),
             (self.sync_dlg.is_some(), Dlg::Sync),
         ];
         all.into_iter().filter(|d| d.0).map(|d| d.1).collect()
@@ -759,7 +884,7 @@ impl CyberTuxApp {
 
     /// Something has to be answered or closed first.
     fn modal_open(&self) -> bool {
-        self.sync_dlg.is_some() || self.bm_editor.is_some() || !self.dialogs_open().is_empty()
+        self.sync_dlg.is_some() || self.bm_editor.is_some() || self.import_dlg.is_some() || !self.dialogs_open().is_empty()
     }
 
     /// Decide at the start of a frame which dialog the keys are for: the one that was in
@@ -843,7 +968,12 @@ impl CyberTuxApp {
 
     /// The local pane is in use: commands are for the files on this computer.
     fn on_local(&self) -> bool {
-        self.settings.local_pane && self.local_active
+        self.two_sides() && self.local_active
+    }
+
+    /// The files on this computer are shown too.
+    fn two_sides(&self) -> bool {
+        self.settings.local_pane || self.settings.ocean()
     }
 
     fn tell(&mut self, p: Problem) {
@@ -900,7 +1030,7 @@ impl CyberTuxApp {
 
     /// Where downloads go: the folder shown in the local pane, else the download folder.
     fn download_dir(&self) -> PathBuf {
-        if self.settings.local_pane { self.local.dir.clone() } else { self.settings.download_dir.clone() }
+        if self.two_sides() { self.local.dir.clone() } else { self.settings.download_dir.clone() }
     }
 
     // ------------------------------------------------------------------ connecting
@@ -936,6 +1066,22 @@ impl CyberTuxApp {
         ids
     }
 
+    /// Connect, in a tab of its own if this one is in use.
+    fn connect_to(&mut self, bm: Bookmark, typed_secret: Option<String>) {
+        if let Err(e) = bm.validate() {
+            self.error = Some((e, false));
+            return;
+        }
+        if self.tab_in_use() {
+            // Back to its files, when the user comes back to it.
+            if self.session.is_some() {
+                self.view = View::Browser;
+            }
+            self.new_tab();
+        }
+        self.start_connect(bm, typed_secret);
+    }
+
     fn start_connect(&mut self, bm: Bookmark, typed_secret: Option<String>) {
         if let Err(e) = bm.validate() {
             self.error = Some((e, false));
@@ -946,13 +1092,13 @@ impl CyberTuxApp {
         // One that was used before under this same id has been put in the keyring already.
         let known = || logins.iter().find_map(|(id, _)| Some((self.session_secrets.get(id)?.clone(), *id == bm.id)));
         let (secret, kept_already) = typed.map(|s| (s, false)).or_else(known).map_or((None, false), |(s, k)| (Some(s), k));
-        let of_use = Self::needs_prompt(&bm) || bm.protocol == Protocol::Sftp && bm.ssh_auth == SshAuth::PrivateKey || bm.protocol == Protocol::Gcs;
+        let of_use = Self::needs_prompt(&bm) || bm.protocol == Protocol::Sftp && matches!(bm.ssh_auth, SshAuth::PrivateKey | SshAuth::Auto) || bm.protocol == Protocol::Gcs;
         let kept: Vec<Uuid> = logins.into_iter().filter(|(_, kept)| *kept).map(|(id, _)| id).collect();
         if secret.is_some() || kept.is_empty() || !of_use {
             return self.connect_or_ask(bm, Login { secret, kept: kept_already, asked: false });
         }
         // The keyring may have to be unlocked first: don't wait for that here.
-        self.conn_gen += 1;
+        self.conn_gen = self.new_id();
         let gen = self.conn_gen;
         self.connecting = Some(bm.display_name());
         self.status = "Looking up the password…".into();
@@ -979,6 +1125,9 @@ impl CyberTuxApp {
                 secret: String::new(),
                 passphrase: false,
                 focused: false,
+                extra: None,
+                save_extra: false,
+                login: None,
             });
             return;
         }
@@ -986,7 +1135,7 @@ impl CyberTuxApp {
     }
 
     fn connect(&mut self, bm: Bookmark, login: Login, trusted: Option<PublicKey>) {
-        self.conn_gen += 1;
+        self.conn_gen = self.new_id();
         let gen = self.conn_gen;
         self.connecting = Some(bm.display_name());
         self.status = format!("Opening {} connection to {}…", bm.protocol.short(), bm.display_name());
@@ -1031,11 +1180,13 @@ impl CyberTuxApp {
     /// Another server is going to be shown, or none: close everything that asks something
     /// about this one, and end what the user was doing with its files.
     fn leave_server(&mut self) {
-        self.drag_items = None;
         self.move_hover = None;
         self.drop_targets.clear();
         self.picked = Picked::default();
-        egui::Popup::close_all(&self.ctx);
+        if !self.behind {
+            self.drag_items = None;
+            egui::Popup::close_all(&self.ctx);
+        }
         self.rename_dlg = None;
         self.create_dlg = None;
         self.goto_dlg = None;
@@ -1052,11 +1203,11 @@ impl CyberTuxApp {
     /// Close a connection that isn't shown anymore, when nothing uses it.
     fn hang_up(&mut self, remote: &SharedRemote) {
         let same = |r: &SharedRemote| Arc::ptr_eq(r, remote);
-        let used = self.session.as_ref().is_some_and(|s| same(&s.remote))
-            || self.queue.items.iter().any(|t| t.is_active() && same(&t.remote))
+        let from = |j: &Job| matches!(j, Job::Relay(r) if same(&r.from));
+        let used = self.tab_with(remote).is_some()
+            || self.queue.items.iter().any(|t| t.is_active() && (same(&t.remote) || from(&t.job)))
             || self.watches.iter().any(|w| same(&w.remote))
             || self.sync_dlg.as_ref().is_some_and(|d| same(d.remote()))
-            || self.moving.as_ref().is_some_and(same)
             || self.busy_ops > 0;
         if !used {
             let r = remote.clone();
@@ -1066,7 +1217,7 @@ impl CyberTuxApp {
 
     fn cancel_connecting(&mut self) {
         if self.connecting.take().is_some() {
-            self.conn_gen += 1;
+            self.conn_gen = self.new_id();
             self.status = "Cancelled".into();
         }
     }
@@ -1080,17 +1231,16 @@ impl CyberTuxApp {
                 w.stop.store(true, Ordering::Relaxed);
             }
             self.watches.retain(|w| !Arc::ptr_eq(&w.remote, &s.remote));
+            if matches!(&self.clipboard, Some(Clip::Remote { remote, .. }) if Arc::ptr_eq(remote, &s.remote)) {
+                self.clipboard = None;
+            }
             self.hang_up(&s.remote);
         }
         self.leave_server();
         self.version += 1;
-        if let Some(Clip::Remote { .. }) = self.clipboard {
-            self.clipboard = None;
-        }
         self.view = View::Bookmarks;
-        self.local_active = false;
+        self.local_active &= self.behind;
         self.status = "Disconnected".into();
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Title("CyberTux".into()));
     }
 
     /// Returns the id of the entry.
@@ -1121,7 +1271,7 @@ impl CyberTuxApp {
             let used = self.bookmarks.iter().any(|b| b.id == id)
                 || self.history.iter().any(|h| h.id == id)
                 || saved.iter().any(|b| b.id == id)
-                || self.session.as_ref().is_some_and(|s| s.bm.id == id);
+                || self.sessions().any(|s| s.bm.id == id);
             if !used {
                 gone.push(id);
                 self.session_secrets.remove(&id);
@@ -1303,17 +1453,22 @@ impl CyberTuxApp {
         let (id, remote) = (info.id, info.remote.clone());
         let (cancel, bytes, files) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
         info.calc = Calc::Running { cancel: cancel.clone(), bytes: bytes.clone(), files: files.clone() };
-        let path = info.entry.path.clone();
+        let all = info.all.clone();
         self.rt.spawn(async move {
             let mut size = FolderSize::default();
+            for e in all.iter().filter(|e| !e.is_dir) {
+                size.files += 1;
+                size.bytes += e.size.unwrap_or(0);
+            }
+            // The items themselves count when there are several.
+            size.folders = if all.len() > 1 { all.iter().filter(|e| e.is_dir).count() } else { 0 };
             let res = async {
-                remote
-                    .fresh(true)
-                    .await?
-                    .crawl(&path, &cancel, |dir, listing| {
+                let remote = remote.fresh(true).await?;
+                for path in all.iter().filter(|e| e.is_dir).map(|e| &e.path) {
+                    remote.crawl(path, &cancel, |dir, listing| {
                         let list = match listing {
                             Ok(l) => l,
-                            Err(e) if dir == path || is_connection_error(&e) => return Err(e),
+                            Err(e) if dir == *path || is_connection_error(&e) => return Err(e),
                             Err(_) => {
                                 size.unreadable += 1;
                                 return Ok(vec![]);
@@ -1331,7 +1486,9 @@ impl CyberTuxApp {
                         files.store(size.files, Ordering::Relaxed);
                         Ok(subfolders(&list))
                     })
-                    .await
+                    .await?;
+                }
+                anyhow::Ok(())
             }
             .await;
             if !cancel.load(Ordering::Relaxed) {
@@ -1348,9 +1505,10 @@ impl CyberTuxApp {
         let send = self.send();
         self.busy_ops += 1;
         let was = self.session.as_ref().map(|s| s.selected.clone()).unwrap_or_default();
+        let told = self.undo_next.take();
         self.rt.spawn(async move {
             let result = async { f(remote.fresh(true).await?).await }.await.map_err(Into::into);
-            send(Event::OpDone { remote, result, select, was });
+            send(Event::OpDone { remote, result, select, was, told });
         });
     }
 
@@ -1369,7 +1527,7 @@ impl CyberTuxApp {
                 _ => vec![],
             };
             let changed = t.job.changes_remote().then(|| t.job.remote_dir());
-            send(Event::TransferDone { remote: t.remote.clone(), noun: t.job.noun(), result: t.status(), skipped: t.all_skipped(), changed, local: t.job.local_dir(), made });
+            send(Event::TransferDone { remote: t.remote.clone(), noun: t.job.noun(), result: t.status(), skipped: t.all_skipped(), changed, local: t.job.local_dir(), made, source: if let Job::Relay(r) = &t.job { Some(r.from.clone()) } else { None }, id: t.id });
         })
     }
 
@@ -1379,6 +1537,7 @@ impl CyberTuxApp {
             remote,
             job,
             overwrite: self.settings.overwrite,
+            answers: self.answers(1),
             keep_dates: self.settings.keep_dates,
             temp: self.settings.temp_names,
             retries: self.settings.retries,
@@ -1399,6 +1558,7 @@ impl CyberTuxApp {
     fn download_from(&mut self, remote: SharedRemote, entries: Vec<RemoteEntry>, dir: PathBuf) {
         // Search results can have the same name.
         let mut used = HashSet::new();
+        let mut jobs = Vec::new();
         for e in entries {
             let name = local_name(&e.name);
             let again = !used.insert(crate::files::name_key(&name));
@@ -1406,8 +1566,9 @@ impl CyberTuxApp {
             if let Job::Download { numbered, .. } = &mut job {
                 *numbered = again;
             }
-            self.queue_job(remote.clone(), job, None);
+            jobs.push(job);
         }
+        self.queue_jobs(&remote, jobs);
     }
 
     fn upload(&mut self, files: Vec<PathBuf>, remote_dir: String) {
@@ -1423,14 +1584,16 @@ impl CyberTuxApp {
             return;
         }
         let mut used = HashSet::new();
+        let mut jobs = Vec::new();
         for f in files {
             let again = !used.insert(f.file_name().map(|n| n.to_os_string()));
             let mut job = Job::upload(&f, &remote_dir);
             if let Job::Upload { numbered, .. } = &mut job {
                 *numbered = again;
             }
-            self.queue_job(remote.clone(), job, None);
+            jobs.push(job);
         }
+        self.queue_jobs(&remote, jobs);
     }
 
     fn pick_files(&self, folder: bool, remote_dir: String) {
@@ -1447,294 +1610,347 @@ impl CyberTuxApp {
 
     // ------------------------------------------------------------------ events
 
-    fn handle_events(&mut self) {
-        while let Ok(ev) = self.rx.try_recv() {
-            match ev {
-                Event::SecretFound { gen, bm, login } => {
-                    if gen == self.conn_gen {
-                        self.connect_or_ask(bm, login);
+    fn event(&mut self, ev: Event) {
+        match ev {
+            Event::SecretFound { gen, bm, login } => {
+                if gen == self.conn_gen {
+                    self.connect_or_ask(bm, login);
+                }
+            }
+            Event::EditorSecret { id, secret } => {
+                if let Some(d) = self.bm_editor.as_mut().filter(|d| d.bm.id == id && d.looking) {
+                    d.looking = false;
+                    d.had = !secret.is_empty();
+                    if d.password.is_empty() {
+                        d.password = secret;
                     }
                 }
-                Event::EditorSecret { id, secret } => {
-                    if let Some(d) = self.bm_editor.as_mut().filter(|d| d.bm.id == id && d.looking) {
-                        d.looking = false;
-                        d.had = !secret.is_empty();
-                        if d.password.is_empty() {
-                            d.password = secret;
+            }
+            Event::Tell(msg, true) => self.error = Some((msg, false)),
+            Event::Tell(msg, false) => self.say(msg),
+            Event::Update(id, news) => self.update_news(id, news),
+            Event::Changelog(id, r) => self.got_changelog(id, r),
+            Event::Exists(q) => self.exists_asked(q),
+            Event::Connected { gen, bm, remote, start, login } => {
+                if gen != self.conn_gen {
+                    // Cancelled in the meantime.
+                    self.rt.spawn(async move { remote.hang_up().await });
+                    return;
+                }
+                self.connecting = None;
+                let id = self.add_history(&bm);
+                self.note_login(&bm, id, &login);
+                self.leave_server();
+                self.end_search();
+                self.servers.push((Arc::downgrade(&remote), bm.clone()));
+                self.go_on_with(&remote, &bm);
+                // What earlier uploads left there, for example after a crash.
+                let r = remote.clone();
+                self.rt.spawn(async move { r.clean_leftovers().await });
+                let old = self.session.replace(Session {
+                    bm,
+                    remote,
+                    cwd: start.clone(),
+                    entries: vec![],
+                    loading: true,
+                    opening: None,
+                    failed: None,
+                    back: vec![],
+                    fwd: vec![],
+                    selected: Arc::default(),
+                    anchor: None,
+                    cursor: None,
+                    select_next: vec![],
+                    list_gen: 0,
+                    nav_undo: None,
+                    search: None,
+                });
+                if let Some(old) = old {
+                    self.hang_up(&old.remote);
+                }
+                self.version += 1;
+                self.local_active &= self.behind;
+                self.view = View::Browser;
+                self.filter.clear();
+                self.list(start, vec![]);
+            }
+            Event::ConnectFailed { gen, bm, login, error, why } => {
+                if gen != self.conn_gen {
+                    return;
+                }
+                self.connecting = None;
+                self.status = "Connection failed".into();
+                if matches!(why, Refusal::Other) {
+                    self.leftovers_wait(&bm);
+                }
+                let passphrase = matches!(why, Refusal::Passphrase);
+                // Asking for a password doesn't help when a key was refused.
+                let auto = bm.protocol == Protocol::Sftp && bm.ssh_auth == SshAuth::Auto;
+                let with_password = Self::needs_prompt(&bm) || auto || login.secret.is_some() && bm.protocol != Protocol::Sftp;
+                let first = auto && login.secret.is_none();
+                match why {
+                    Refusal::HostKey(issue) => {
+                        self.status = "Verify the server's host key".into();
+                        self.host_prompt = Some((issue, bm, login));
+                    }
+                    Refusal::Extra(n) => {
+                        self.status = "Another password is needed".into();
+                        let message = n.to_string();
+                        self.pw_prompt = Some(PwPrompt { message, passphrase: false, bm, secret: String::new(), focused: false, extra: Some(n.what), save_extra: false, login: Some(login) });
+                    }
+                    Refusal::Login | Refusal::Passphrase if passphrase || with_password => {
+                        for (id, _) in self.same_login(&bm) {
+                            self.session_secrets.remove(&id);
+                        }
+                        let message = if passphrase { error.text } else if first { format!("Login to {} with username and password", bm.display_name()) } else { {
+                            let why = first_line(&error.text);
+                            match why.strip_prefix("Authentication failed") {
+                                Some(rest) => format!("Login failed{rest}"),
+                                None => format!("Login failed: {why}"),
+                            }
+                        } };
+                        self.pw_prompt = Some(PwPrompt { message, passphrase, bm, secret: String::new(), focused: false, extra: None, save_extra: false, login: None });
+                    }
+                    _ => self.error = Some((error.text, false)),
+                }
+            }
+            Event::Listed { gen, dir, result } => {
+                let Some(s) = &mut self.session else { return };
+                if gen != s.list_gen {
+                    return;
+                }
+                s.loading = false;
+                s.opening = None;
+                match result {
+                    Ok(entries) => {
+                        let changed = s.cwd != dir;
+                        s.cwd = dir;
+                        s.entries = entries;
+                        s.failed = None;
+                        self.version += 1;
+                        if changed {
+                            s.unselect();
+                        } else if !s.selected.is_empty() && s.search.is_none() {
+                            let paths: HashSet<&String> = s.entries.iter().map(|e| &e.path).collect();
+                            let kept = s.selected.iter().filter(|p| paths.contains(p)).cloned().collect();
+                            s.selected = Arc::new(kept);
+                        }
+                        let mut there: HashSet<String> = std::mem::take(&mut s.select_next).into_iter().collect();
+                        if !there.is_empty() {
+                            let paths: HashSet<&String> = s.entries.iter().map(|e| &e.path).collect();
+                            there.retain(|p| paths.contains(p));
+                        }
+                        if !there.is_empty() {
+                            s.unselect();
+                            s.selected = Arc::new(there);
+                            self.reveal = Some(usize::MAX); // the first selected one
+                        }
+                        s.nav_undo = None;
+                        let shown = s.entries.iter().filter(|e| self.settings.show_hidden || !hidden_name(&e.name)).count();
+                        // Leave a message about something that just finished for a moment.
+                        if changed || self.said.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
+                            self.status = format!("{shown} {}", if shown == 1 { "File" } else { "Files" });
+                        }
+                        self.future_listed();
+                    }
+                    Err(e) => {
+                        // Undo the back/forward change of a navigation that failed.
+                        if let Some((back, fwd)) = s.nav_undo.take() {
+                            (s.back, s.fwd) = (back, fwd);
+                        }
+                        s.select_next.clear();
+                        // The folder we tried to open may have been deleted: re-read the
+                        // current one so the list isn't stale.
+                        let stale = s.cwd != dir;
+                        if !stale {
+                            s.failed = Some(first_line(&e.text));
+                            if s.entries.is_empty() {
+                                self.version += 1;
+                            }
+                        }
+                        self.status = "Listing failed".into();
+                        // Reading the current folder again may fail too: what was asked for
+                        // is the thing to tell.
+                        self.error.get_or_insert((format!("Cannot list {dir}: {}", e.text), e.lost));
+                        if stale && !e.lost {
+                            self.refresh();
                         }
                     }
                 }
-                Event::Tell(msg, true) => self.error = Some((msg, false)),
-                Event::Tell(msg, false) => self.say(msg),
-                Event::Update(id, news) => self.update_news(id, news),
-                Event::Changelog(id, r) => self.got_changelog(id, r),
-                Event::Connected { gen, bm, remote, start, login } => {
-                    if gen != self.conn_gen {
-                        // Cancelled in the meantime.
-                        self.rt.spawn(async move { remote.hang_up().await });
-                        continue;
-                    }
-                    self.connecting = None;
-                    let id = self.add_history(&bm);
-                    self.note_login(&bm, id, &login);
-                    self.leave_server();
-                    self.end_search();
-                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} – CyberTux", bm.display_name())));
-                    // What earlier uploads left there, for example after a crash.
-                    let r = remote.clone();
-                    self.rt.spawn(async move { r.clean_leftovers().await });
-                    let old = self.session.replace(Session {
-                        bm,
-                        remote,
-                        cwd: start.clone(),
-                        entries: vec![],
-                        loading: true,
-                        opening: None,
-                        failed: None,
-                        back: vec![],
-                        fwd: vec![],
-                        selected: Arc::default(),
-                        anchor: None,
-                        cursor: None,
-                        select_next: vec![],
-                        list_gen: 0,
-                        nav_undo: None,
-                        search: None,
-                    });
-                    if let Some(old) = old {
-                        self.hang_up(&old.remote);
-                    }
-                    self.version += 1;
-                    self.local_active = false;
-                    self.view = View::Browser;
-                    self.filter.clear();
-                    self.list(start, vec![]);
+            }
+            Event::AskDelete(remote, v) => self.delete_dlg = Some(About { remote, what: v }),
+            Event::MovedHere(text, pairs) => {
+                let name = pairs.first().map(|p| p.0.to_string_lossy().into_owned()).unwrap_or_default();
+                self.note_told(text, String::new(), future::look::Kind::of(&name), false, Some(future::Undo::Moved(pairs)), None);
+            }
+            Event::Inside(m) => self.future_inside(m),
+            Event::Fresh(v) => self.future_fresh(v),
+            Event::MoveDone { remote, result, moved, dest, from_clip } => {
+                if !moved.is_empty() {
+                    let mut pairs: Vec<(String, String)> = moved.iter().map(|p| (join_path(&dest, &file_name(p)), p.clone())).collect();
+                    pairs.sort();
+                    let what = if pairs.len() == 1 { file_name(&pairs[0].1) } else { plural(pairs.len(), "item") };
+                    let to = if dest == "/" { "the top folder".to_string() } else { file_name(&dest) };
+                    self.note_told(format!("{what} moved to {to}"), String::new(), future::look::Kind::of(&pairs[0].1), false, Some(future::Undo::Renamed { remote: remote.clone(), pairs }), None);
                 }
-                Event::ConnectFailed { gen, bm, login, error, why } => {
-                    if gen != self.conn_gen {
-                        continue;
-                    }
-                    self.connecting = None;
-                    self.status = "Connection failed".into();
-                    let passphrase = matches!(why, Refusal::Passphrase);
-                    // Asking for a password doesn't help when a key was refused.
-                    let with_password = Self::needs_prompt(&bm) || login.secret.is_some() && bm.protocol != Protocol::Sftp;
-                    match why {
-                        Refusal::HostKey(issue) => {
-                            self.status = "Verify the server's host key".into();
-                            self.host_prompt = Some((issue, bm, login));
-                        }
-                        Refusal::Login | Refusal::Passphrase if passphrase || with_password => {
-                            for (id, _) in self.same_login(&bm) {
-                                self.session_secrets.remove(&id);
-                            }
-                            let message = if passphrase { error.text } else { {
-                                let why = first_line(&error.text);
-                                match why.strip_prefix("Authentication failed") {
-                                    Some(rest) => format!("Login failed{rest}"),
-                                    None => format!("Login failed: {why}"),
-                                }
-                            } };
-                            self.pw_prompt = Some(PwPrompt { message, passphrase, bm, secret: String::new(), focused: false });
-                        }
-                        _ => self.error = Some((error.text, false)),
-                    }
+                if self.moving.as_ref().is_some_and(|m| Arc::ptr_eq(m, &remote)) {
+                    self.moving = None;
                 }
-                Event::Listed { gen, dir, result } => {
-                    let Some(s) = &mut self.session else { continue };
-                    if gen != s.list_gen {
-                        continue;
-                    }
-                    s.loading = false;
-                    s.opening = None;
-                    match result {
-                        Ok(entries) => {
-                            let changed = s.cwd != dir;
-                            s.cwd = dir;
-                            s.entries = entries;
-                            s.failed = None;
-                            self.version += 1;
-                            if changed {
-                                s.unselect();
-                            } else if !s.selected.is_empty() && s.search.is_none() {
-                                let paths: HashSet<&String> = s.entries.iter().map(|e| &e.path).collect();
-                                let kept = s.selected.iter().filter(|p| paths.contains(p)).cloned().collect();
-                                s.selected = Arc::new(kept);
-                            }
-                            let mut there: HashSet<String> = std::mem::take(&mut s.select_next).into_iter().collect();
-                            if !there.is_empty() {
-                                let paths: HashSet<&String> = s.entries.iter().map(|e| &e.path).collect();
-                                there.retain(|p| paths.contains(p));
-                            }
-                            if !there.is_empty() {
-                                s.unselect();
-                                s.selected = Arc::new(there);
-                                self.reveal = Some(usize::MAX); // the first selected one
-                            }
-                            s.nav_undo = None;
-                            let shown = s.entries.iter().filter(|e| self.settings.show_hidden || !hidden_name(&e.name)).count();
-                            // Leave a message about something that just finished for a moment.
-                            if changed || self.said.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
-                                self.status = format!("{shown} {}", if shown == 1 { "File" } else { "Files" });
-                            }
-                        }
-                        Err(e) => {
-                            // Undo the back/forward change of a navigation that failed.
-                            if let Some((back, fwd)) = s.nav_undo.take() {
-                                (s.back, s.fwd) = (back, fwd);
-                            }
-                            s.select_next.clear();
-                            // The folder we tried to open may have been deleted: re-read the
-                            // current one so the list isn't stale.
-                            let stale = s.cwd != dir;
-                            if !stale {
-                                s.failed = Some(first_line(&e.text));
-                                if s.entries.is_empty() {
-                                    self.version += 1;
-                                }
-                            }
-                            self.status = "Listing failed".into();
-                            // Reading the current folder again may fail too: what was asked for
-                            // is the thing to tell.
-                            self.error.get_or_insert((format!("Cannot list {dir}: {}", e.text), e.lost));
-                            if stale && !e.lost {
-                                self.refresh();
+                if from_clip {
+                    // Keep only what wasn't moved, so a Paste can be retried. Something
+                    // else may have been cut in the meantime.
+                    if let Some(Clip::Remote { items, cut: true, remote: r, .. }) = &mut self.clipboard {
+                        if Arc::ptr_eq(r, &remote) {
+                            items.retain(|e| !moved.contains(&e.path));
+                            if items.is_empty() {
+                                self.clipboard = None;
                             }
                         }
                     }
                 }
-                Event::MoveDone { remote, result, moved, from_clip } => {
-                    if self.moving.as_ref().is_some_and(|m| Arc::ptr_eq(m, &remote)) {
-                        self.moving = None;
+                self.op_ended(&remote, result);
+            }
+            Event::OpDone { remote, result, select, was, told } => {
+                if let Some((text, undo)) = told {
+                    // Some of it may have been deleted, also when not everything was.
+                    if result.is_ok() || matches!(undo, future::Undo::Deleted { .. }) {
+                        let kind = future::look::Kind::of(text.split(" deleted").next().unwrap_or(&text).split(" is now").next().unwrap_or(&text));
+                        self.note_told(text, String::new(), kind, false, Some(undo), None);
                     }
-                    if from_clip {
-                        // Keep only what wasn't moved, so a Paste can be retried. Something
-                        // else may have been cut in the meantime.
-                        if let Some(Clip::Remote { items, cut: true, remote: r, .. }) = &mut self.clipboard {
-                            if Arc::ptr_eq(r, &remote) {
-                                items.retain(|e| !moved.contains(&e.path));
-                                if items.is_empty() {
-                                    self.clipboard = None;
-                                }
+                }
+                if let Some(s) = self.session.as_mut().filter(|s| result.is_ok() && Arc::ptr_eq(&s.remote, &remote)) {
+                    // Leave the selection alone if it was changed since.
+                    if s.selected == was {
+                        s.select_next = select;
+                    }
+                }
+                self.busy_ops = self.busy_ops.saturating_sub(1);
+                self.op_ended(&remote, result);
+            }
+            Event::ModeSet { id, mode } => {
+                if let Some(i) = self.info_dlg.as_mut().filter(|i| i.id == id) {
+                    i.applying = false;
+                    i.entry.permissions = mode.or(i.entry.permissions);
+                }
+            }
+            Event::TransferDone { remote, noun, result, skipped, changed, local, made, source, id } => {
+                if let Some(t) = self.queue.items.iter().find(|t| t.id == id).cloned() {
+                    self.told_transfer(&t);
+                }
+                if let Some(from) = source {
+                    // Moved from another server: it has changed too.
+                    match self.tab_with(&from) {
+                        Some(i) => self.with_tab(i, |me| {
+                            if me.session.as_ref().is_some_and(|s| !s.loading && s.search.is_none()) {
+                                me.refresh();
                             }
+                        }),
+                        None => self.hang_up(&from),
+                    }
+                }
+                if let Some(s) = self.session.as_mut().filter(|s| Arc::ptr_eq(&s.remote, &remote)) {
+                    if let Some(dir) = &changed {
+                        if s.cwd == *dir && !made.is_empty() && s.selected.is_empty() {
+                            s.select_next = made;
+                        }
+                        // While a folder is being opened, its listing will be fresh anyway.
+                        let inside = |a: &str, b: &str| a == b || a.starts_with(&format!("{}/", b.trim_end_matches('/')));
+                        let shown = inside(dir, &s.cwd) || inside(&s.cwd, dir) || s.cwd == parent_path(dir);
+                        if !s.loading && s.search.is_none() && shown {
+                            self.refresh();
                         }
                     }
-                    self.op_ended(&remote, result);
+                } else {
+                    self.hang_up(&remote);
                 }
-                Event::OpDone { remote, result, select, was } => {
-                    if let Some(s) = self.session.as_mut().filter(|s| result.is_ok() && Arc::ptr_eq(&s.remote, &remote)) {
-                        // Leave the selection alone if it was changed since.
-                        if s.selected == was {
-                            s.select_next = select;
-                        }
-                    }
-                    self.busy_ops = self.busy_ops.saturating_sub(1);
-                    self.op_ended(&remote, result);
-                }
-                Event::ModeSet { id, mode } => {
-                    if let Some(i) = self.info_dlg.as_mut().filter(|i| i.id == id) {
-                        i.applying = false;
-                        i.entry.permissions = mode.or(i.entry.permissions);
-                    }
-                }
-                Event::TransferDone { remote, noun, result, skipped, changed, local, made } => {
-                    if let Some(s) = self.session.as_mut().filter(|s| Arc::ptr_eq(&s.remote, &remote)) {
-                        if let Some(dir) = &changed {
-                            if s.cwd == *dir && !made.is_empty() && s.selected.is_empty() {
-                                s.select_next = made;
-                            }
-                            // While a folder is being opened, its listing will be fresh anyway.
-                            let inside = |a: &str, b: &str| a == b || a.starts_with(&format!("{}/", b.trim_end_matches('/')));
-                            let shown = inside(dir, &s.cwd) || inside(&s.cwd, dir) || s.cwd == parent_path(dir);
-                            if !s.loading && s.search.is_none() && shown {
-                                self.refresh();
-                            }
-                        }
-                    } else {
-                        self.hang_up(&remote);
-                    }
-                    if self.settings.local_pane && local.is_some_and(|d| d.starts_with(&self.local.dir) || self.local.dir.starts_with(&d)) {
-                        self.local_refresh();
-                    }
-                    self.say(match result {
-                        Status::Done if skipped => format!("{noun} skipped: it exists already"),
-                        Status::Done => format!("{noun} complete"),
-                        Status::Cancelled => format!("{noun} stopped"),
-                        _ => format!("{noun} failed – see Transfers"),
-                    });
-                }
-                Event::EditReady { local, path, remote, mtime } => {
-                    self.status = format!("Editing {} – changes upload automatically when you save", file_name(&path));
-                    self.edits.push(EditWatch { local, remote_path: path, remote, mtime, upload: None });
-                }
-                Event::SearchFound { id, items, folders } => {
-                    if let Some(f) = self.session.as_mut().and_then(|s| s.search.as_mut()).filter(|f| f.id == id) {
-                        f.folders = folders;
-                        if !items.is_empty() {
-                            f.found.extend(items);
-                            self.version += 1;
-                        }
-                    }
-                }
-                Event::SearchDone { id, note, error } => {
-                    if let Some(f) = self.session.as_mut().and_then(|s| s.search.as_mut()).filter(|f| f.id == id) {
-                        f.running = false;
-                        f.note = note;
-                        if let Some(e) = error {
-                            self.error = Some((format!("The search could not be completed: {}", e.text), e.lost));
-                        }
-                    }
-                }
-                Event::SizeDone { id, result } => {
-                    if let Some(i) = self.info_dlg.as_mut().filter(|i| i.id == id) {
-                        i.calc = match result {
-                            Ok(s) => Calc::Done(s),
-                            Err(e) => Calc::Failed(e),
-                        };
-                    }
-                }
-                Event::LocalListed { gen, dir, result } => self.local_listed(gen, dir, result),
-                Event::LocalDone { result, select } => {
-                    match result {
-                        Ok(msg) => self.status = msg,
-                        Err(e) => self.error = Some((e, false)),
-                    }
-                    self.local.select_after = select;
+                if self.two_sides() && local.is_some_and(|d| d.starts_with(&self.local.dir) || self.local.dir.starts_with(&d)) {
                     self.local_refresh();
                 }
-                Event::PlanReady { id, result } => self.plan_ready(id, result),
-                Event::LocalPolled { gen, changed } => self.local_polled(gen, changed),
-                Event::LocalPlaces(p) => self.local.places = Some(p),
-                Event::PickedSyncDir(id, p) => self.picked_sync_dir(id, p),
-                Event::WatchJob { id, items, reply } => self.watch_job(id, items, reply),
-                Event::PickedUpload(remote, files, dir) => self.upload_to(remote, files, dir),
-                Event::PickedDownloadDir(remote, dir, entries) => self.download_from(remote, entries, dir),
-                Event::PickedDownloadFile(remote, to, e) => {
-                    let local_dir = to.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                    // The file dialog already asked about replacing an existing file.
-                    let job = Job::Download { remote: e.path.clone(), is_dir: false, local_dir, exact: Some(to), known: Some(e), numbered: false };
-                    let req = self.request(remote, job);
-                    self.queue.push(&self.rt, Request { overwrite: OverwriteMode::Overwrite, ..req });
-                    self.transfers_open |= self.settings.open_transfers;
-                }
-                Event::SignedUrl(r) => match r {
-                    Ok(url) => {
-                        self.ctx.copy_text(url);
-                        self.say("Link copied to the clipboard. Anyone who has it can download the file until it expires.".into());
-                    }
-                    Err(e) => self.error = Some((format!("Could not make a link: {}", e.text), e.lost)),
-                },
-                Event::PickedKey(p) => {
-                    let p = p.to_string_lossy().into_owned();
-                    let bm = if let Some(d) = &mut self.connect_dlg { Some(&mut d.bm) } else { self.bm_editor.as_mut().map(|d| &mut d.bm) };
-                    if let Some(bm) = bm {
-                        if bm.protocol == Protocol::Gcs { bm.username = p } else { bm.key_path = p }
+                self.say(match result {
+                    Status::Done if skipped => format!("{noun} skipped: it exists already"),
+                    Status::Done => format!("{noun} complete"),
+                    Status::Cancelled => format!("{noun} stopped"),
+                    _ => format!("{noun} failed – see Transfers"),
+                });
+            }
+            Event::EditReady { local, path, remote, mtime } => {
+                self.status = format!("Editing {} – changes upload automatically when you save", file_name(&path));
+                self.edits.push(EditWatch { local, remote_path: path, remote, mtime, upload: None });
+            }
+            Event::SearchFound { id, items, folders } => {
+                if let Some(f) = self.session.as_mut().and_then(|s| s.search.as_mut()).filter(|f| f.id == id) {
+                    f.folders = folders;
+                    if !items.is_empty() {
+                        f.found.extend(items);
+                        self.version += 1;
                     }
                 }
-                Event::PickedSettingsDir(p) => {
-                    self.settings.download_dir = p;
-                    self.save_settings();
+            }
+            Event::SearchDone { id, note, error } => {
+                if let Some(f) = self.session.as_mut().and_then(|s| s.search.as_mut()).filter(|f| f.id == id) {
+                    f.running = false;
+                    f.note = note;
+                    if let Some(e) = error {
+                        self.error = Some((format!("The search could not be completed: {}", e.text), e.lost));
+                    }
                 }
+            }
+            Event::SizeDone { id, result } => {
+                if let Some(i) = self.info_dlg.as_mut().filter(|i| i.id == id) {
+                    i.calc = match result {
+                        Ok(s) => Calc::Done(s),
+                        Err(e) => Calc::Failed(e),
+                    };
+                }
+            }
+            Event::LocalListed { gen, dir, result } => self.local_listed(gen, dir, result),
+            Event::LocalDone { result, select } => {
+                match result {
+                    Ok(msg) => self.status = msg,
+                    Err(e) => self.error = Some((e, false)),
+                }
+                self.local.select_after = select;
+                self.local_refresh();
+            }
+            Event::PlanReady { id, result } => self.plan_ready(id, result),
+            Event::LocalPolled { gen, changed } => self.local_polled(gen, changed),
+            Event::LocalPlaces(p) => self.local.places = Some(p),
+            Event::PickedSyncDir(id, p) => self.picked_sync_dir(id, p),
+            Event::WatchJob { id, items, reply } => self.watch_job(id, items, reply),
+            Event::PickedUpload(remote, files, dir) => self.upload_to(remote, files, dir),
+            Event::PickedDownloadDir(remote, dir, entries) => self.download_from(remote, entries, dir),
+            Event::PickedDownloadFile(remote, to, e) => {
+                let local_dir = to.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                // The file dialog already asked about replacing an existing file.
+                let job = Job::Download { remote: e.path.clone(), is_dir: false, local_dir, exact: Some(to), known: Some(e), numbered: false };
+                let req = self.request(remote, job);
+                self.queue.push(&self.rt, Request { overwrite: OverwriteMode::Overwrite, ..req });
+                self.transfers_open |= self.settings.open_transfers;
+            }
+            Event::SignedUrl(r) => match r {
+                Ok(url) => {
+                    self.ctx.copy_text(url);
+                    self.say("Link copied to the clipboard. Anyone who has it can download the file until it expires.".into());
+                }
+                Err(e) => self.error = Some((format!("Could not make a link: {}", e.text), e.lost)),
+            },
+            Event::PickedKey(p) => {
+                let p = p.to_string_lossy().into_owned();
+                let bm = if let Some(d) = &mut self.connect_dlg { Some(&mut d.bm) } else { self.bm_editor.as_mut().map(|d| &mut d.bm) };
+                if let Some(bm) = bm {
+                    if bm.protocol == Protocol::Gcs { bm.username = p } else { bm.key_path = p }
+                }
+            }
+            Event::ImportFound(id, r) => self.import_found(id, r),
+            Event::TakenOut(remote, items, dir, o) => self.taken_out(remote, items, dir, o),
+            Event::PickedLocal(p) => self.local_go(p),
+            Event::PickedEditor(p) => {
+                self.settings.editor = p.to_string_lossy().into_owned();
+                self.save_settings();
+            }
+            Event::PickedSettingsDir(p) => {
+                self.settings.download_dir = p;
+                self.save_settings();
             }
         }
     }
@@ -1742,6 +1958,7 @@ impl CyberTuxApp {
     /// Something on a server has finished: tell how it went, and show what's there now.
     fn op_ended(&mut self, remote: &SharedRemote, result: Result<String, Problem>) {
         match result {
+            Ok(msg) if msg.is_empty() => {}
             Ok(msg) => self.say(msg),
             Err(e) => {
                 self.status = "Not everything worked".into();
@@ -1769,15 +1986,29 @@ impl CyberTuxApp {
                     return;
                 }
                 if let Some(b) = self.bookmarks.iter().find(|b| b.display_name() == s).cloned() {
-                    self.start_connect(b, None);
+                    self.connect_to(b, None);
                 } else if let Some((b, pw)) = parse_url_secret(&s, None) {
                     let b = Bookmark { save_secret: false, ..b };
-                    self.start_connect(b, pw);
+                    self.connect_to(b, pw);
                 } else {
                     self.error = Some((format!("Cannot understand “{s}”. Use e.g. sftp://user@host or ftp://host"), false));
                 }
             }
-            Action::Connect(b) => self.start_connect(b, None),
+            Action::Connect(b) => self.connect_to(b, None),
+            Action::NewTab => self.new_tab(),
+            Action::ShowTab(i) => self.show_tab(i),
+            Action::CloseTab(i) => self.close_tab(i),
+            Action::TurnTab(on) => {
+                let n = self.tabs.len();
+                self.show_tab((self.tab + if on { 1 } else { n - 1 }) % n);
+            }
+            Action::SameInNewTab => {
+                if let Some(s) = &self.session {
+                    let bm = Bookmark { path: s.cwd.clone(), ..s.bm.clone() };
+                    self.connect_to(bm, None);
+                }
+            }
+            Action::CopyFrom(d, dest, cut) => self.copy_from(&d.remote, d.from, d.items.to_vec(), dest, cut),
             Action::Disconnect if self.connecting.is_some() => self.cancel_connecting(),
             Action::Disconnect => self.disconnect(),
             Action::Reconnect => {
@@ -1934,6 +2165,7 @@ impl CyberTuxApp {
                     self.local_trash(v);
                 }
             }
+            Action::ResumeLeftovers(ids) => self.resume_leftovers(&ids),
             Action::Retry(ids, start_over) => {
                 for id in ids {
                     self.retry(id, start_over);
@@ -1959,19 +2191,47 @@ impl CyberTuxApp {
                     return;
                 }
                 let Some(a) = self.about(v) else { return };
-                if self.settings.confirm_delete {
+                if self.settings.ocean() {
+                    self.delete_gently(a);
+                } else if self.settings.confirm_delete {
                     self.delete_dlg = Some(a);
                 } else {
                     self.do_delete(a);
                 }
             }
-            Action::Info(e) => {
+            Action::Terminal(dir) => self.terminal(&dir),
+            Action::LocalTerminal(dir) => self.local_terminal(&dir),
+            Action::PickEditor => {
+                let send = self.send();
+                std::thread::spawn(move || {
+                    let d = rfd::FileDialog::new().set_title("Choose an Editor");
+                    let d = if cfg!(windows) {
+                        d.add_filter("Programs", &["exe", "cmd", "bat"])
+                    } else if cfg!(target_os = "macos") {
+                        d.set_directory("/Applications").add_filter("Applications", &["app"])
+                    } else {
+                        d.set_directory("/usr/bin")
+                    };
+                    if let Some(p) = d.pick_file() {
+                        send(Event::PickedEditor(p));
+                    }
+                });
+            }
+            Action::StopEdit(copy) => {
+                if let Some(i) = self.edits.iter().position(|w| w.local == copy) {
+                    self.stop_edit(i);
+                }
+            }
+            Action::Info(all) => {
+                let Some(e) = all.first().cloned() else { return };
                 self.close_info();
                 let id = self.new_id();
                 let Some(remote) = self.session.as_ref().map(|s| s.remote.clone()) else { return };
                 // Of some items the server doesn't tell: suggest something usual.
-                let mode = e.permissions.unwrap_or(if e.is_dir { 0o755 } else { 0o644 });
-                self.info_dlg = Some(InfoDialog { id, remote, entry: e, mode, octal: format!("{mode:03o}"), applying: false, tab: InfoTab::General, calc: Calc::No });
+                // Of files and folders together: what the files have. Folders can be opened anyway.
+                let like = all.iter().find(|e| !e.is_dir).unwrap_or(&e);
+                let mode = like.permissions.unwrap_or(if like.is_dir { 0o755 } else { 0o644 });
+                self.info_dlg = Some(InfoDialog { id, remote, entry: e, all, inside: Inside::No, mode, octal: format!("{mode:03o}"), applying: false, tab: InfoTab::General, calc: Calc::No });
             }
             Action::Edit(e) => self.edit(e),
             Action::CopyUrl(e) => {
@@ -1989,7 +2249,6 @@ impl CyberTuxApp {
                     let mut bm = s.bm.clone();
                     bm.id = Uuid::new_v4();
                     bm.path = s.cwd.clone();
-                    bm.save_secret = true;
                     let pw = self.session_secrets.get(&s.bm.id).cloned().unwrap_or_default();
                     self.bm_editor = Some(BookmarkEditor::new(bm, pw, true));
                 }
@@ -2023,6 +2282,7 @@ impl CyberTuxApp {
                 }
             }
             Action::DeleteBookmark(id) => self.bookmark_delete = self.bookmarks.iter().find(|b| b.id == id).cloned(),
+            Action::Import => self.open_import(),
             Action::ClearHistory => {
                 let ids: Vec<Uuid> = self.history.drain(..).map(|h| h.id).collect();
                 self.forget_secrets(ids.into_iter());
@@ -2064,6 +2324,16 @@ impl CyberTuxApp {
             },
             Action::LocalCopy(files) => self.clip_local(files),
             Action::LocalPaste => self.paste_local(),
+            Action::LocalMove(files, to) => self.local_move(files, to),
+            Action::SetTheme(t) => self.set_theme(t),
+            Action::LocalPick => {
+                let (send, start) = (self.send(), self.local.dir.clone());
+                std::thread::spawn(move || {
+                    if let Some(d) = rfd::FileDialog::new().set_directory(start).pick_folder() {
+                        send(Event::PickedLocal(d));
+                    }
+                });
+            }
             Action::ToggleHidden => {
                 self.settings.show_hidden = !self.settings.show_hidden;
                 self.save_settings();
@@ -2094,7 +2364,7 @@ impl CyberTuxApp {
                             (Err(Problem { text: format!("{head}\n{}", list.join("\n")), lost: false }), done)
                         }
                     };
-                    send(Event::MoveDone { remote, result, moved, from_clip });
+                    send(Event::MoveDone { remote, result, moved, dest, from_clip });
                 });
             }
             Action::SelectAll => {
@@ -2105,6 +2375,59 @@ impl CyberTuxApp {
             }
             Action::Quit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close), // asks first if transfers run
         }
+    }
+
+    /// The layout with menu bar, toolbar and lists.
+    fn classic_ui(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("menubar").frame(egui::Frame::new().fill(bg()).inner_margin(egui::Margin::symmetric(4, 2))).show(ui, |ui| {
+            self.menu_bar(ui, acts);
+        });
+        egui::Panel::top("toolbar")
+            .frame(egui::Frame::new().fill(toolbar_bg()).inner_margin(egui::Margin::symmetric(6, 4)).stroke(Stroke::new(1.0, border())))
+            .show(ui, |ui| {
+                self.toolbar(ui, acts);
+            });
+        if self.tabs.len() > 1 {
+            let f = egui::Frame::new().fill(toolbar_bg()).inner_margin(egui::Margin { left: 6, right: 6, top: 3, bottom: 0 });
+            egui::Panel::top("tabs").frame(f).show(ui, |ui| self.tab_bar(ui, acts));
+        }
+        let two = self.settings.local_pane;
+        let bar = egui::Frame::new().fill(bg()).inner_margin(egui::Margin::symmetric(6, 4));
+        if !two {
+            egui::Panel::top("pathbar").frame(bar).show(ui, |ui| self.path_bar(ui, acts));
+        }
+        egui::Panel::bottom("statusbar")
+            .frame(egui::Frame::new().fill(toolbar_bg()).inner_margin(egui::Margin::symmetric(8, 3)).stroke(Stroke::new(1.0, border())))
+            .show(ui, |ui| {
+                self.status_bar(ui);
+            });
+        if two {
+            let w = ui.available_width();
+            let r = egui::Panel::left("local_files")
+                .resizable(true)
+                .default_size(w * 0.42)
+                .size_range(220.0..=(w - 330.0).max(221.0))
+                .frame(egui::Frame::new().fill(bg()))
+                .show(ui, |ui| self.local_pane(ui, acts));
+            self.local.rect = r.response.rect;
+        } else {
+            self.local.rect = egui::Rect::NOTHING;
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(bg())).show(ui, |ui| {
+            if two {
+                egui::Panel::top("pathbar2").frame(bar).show(ui, |ui| self.path_bar(ui, acts));
+            }
+            match self.view {
+                View::Bookmarks => self.bookmark_list(ui, acts, false),
+                View::History => self.bookmark_list(ui, acts, true),
+                View::Browser => self.browser(ui, acts),
+            }
+            self.drop_hint(ui);
+        });
+
+        self.internal_drag(&ctx, acts);
+        self.local_drag(&ctx, acts);
     }
 
     /// A question about something on the server that's shown now.
@@ -2123,21 +2446,7 @@ impl CyberTuxApp {
         let n = v.len();
         self.status = format!("Deleting {n} item(s)…");
         self.run_op(remote, vec![], move |r| {
-            Box::pin(async move {
-                let mut failed = Vec::new();
-                for (i, e) in v.iter().enumerate() {
-                    match r.delete(&e.path, e.is_dir, e.is_link).await {
-                        Ok(()) => {}
-                        Err(err) if is_connection_error(&err) => return Err(err.context(format!("{i} of {n} item(s) were deleted"))),
-                        Err(err) => failed.push(format!("• {}: {}", e.name, crate::net::plain(&err))),
-                    }
-                }
-                match (failed.len(), n) {
-                    (0, _) => Ok(format!("Deleted {n} item(s)")),
-                    (_, 1) => anyhow::bail!("Cannot delete {}", failed[0].trim_start_matches("• ")),
-                    (f, _) => anyhow::bail!("Deleted {} of {n} item(s), but not:\n{}", n - f, failed.join("\n")),
-                }
-            })
+            Box::pin(async move { future::delete_all(&r, &v).await })
         });
     }
 
@@ -2147,6 +2456,7 @@ impl CyberTuxApp {
     /// Stop everything so the process can't outlive the main window.
     fn shutdown(&mut self) {
         dbg_log("shutdown: start");
+        self.note_unfinished(true);
         self.queue.items.iter().for_each(|t| t.stop());
         // The window closes right away; main() then gives the stopped transfers a moment
         // to delete their partial files before the process exits.
@@ -2246,6 +2556,20 @@ impl CyberTuxApp {
             if pressed(i, CTRL, Key::F) {
                 acts.push(Action::FocusSearch);
             }
+            if pressed(i, CTRL_SHIFT, Key::T) {
+                acts.push(Action::NewTab);
+            }
+            if pressed(i, CTRL, Key::W) && (self.tabs.len() > 1 || self.session.is_some()) {
+                acts.push(Action::CloseTab(self.tab));
+            }
+            if self.tabs.len() > 1 {
+                if pressed(i, CTRL, Key::PageDown) || pressed(i, egui::Modifiers::CTRL, Key::Tab) {
+                    acts.push(Action::TurnTab(true));
+                }
+                if pressed(i, CTRL, Key::PageUp) || pressed(i, egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Tab) {
+                    acts.push(Action::TurnTab(false));
+                }
+            }
             if pressed(i, CTRL, Key::T) {
                 acts.push(Action::ShowTransfers);
             }
@@ -2342,12 +2666,12 @@ impl CyberTuxApp {
             if i.events.iter().any(|e| matches!(e, egui::Event::Copy)) {
                 acts.push(Action::Copy(sel.to_vec()));
             }
+            if !sel.is_empty() && (pressed(i, ALT, Key::Enter) || pressed(i, CTRL, Key::I)) {
+                acts.push(Action::Info(sel.to_vec()));
+            }
             if let [one] = &sel[..] {
                 if key(i, Key::Enter) || (one.is_dir && pressed(i, CTRL, Key::ArrowDown)) {
                     acts.push(Action::Open(one.clone()));
-                }
-                if pressed(i, ALT, Key::Enter) || pressed(i, CTRL, Key::I) {
-                    acts.push(Action::Info(one.clone()));
                 }
                 if key(i, Key::F2) {
                     acts.push(Action::Rename(one.clone()));
@@ -2359,7 +2683,8 @@ impl CyberTuxApp {
     /// Files and folders dragged in from the desktop (Nemo, Dolphin, …): upload into the
     /// folder row under the pointer, or into the current folder.
     fn desktop_drops(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let own = |p: &std::path::Path| p.starts_with(out::dragged_dir());
+        let hovering = ctx.input(|i| i.raw.hovered_files.iter().any(|f| !f.path.as_deref().is_some_and(own)));
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !hovering && dropped.is_empty() {
             self.drop_at = None;
@@ -2377,6 +2702,12 @@ impl CyberTuxApp {
         }
         // Where the pointer was last during the drag: it can have moved on since.
         let files: Vec<PathBuf> = dropped.into_iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect();
+        // Taken out of this window, and back in.
+        if files.iter().any(|f| own(f)) {
+            self.drop_at = None;
+            self.say("To move things inside CyberTux, keep the pointer in the window".into());
+            return;
+        }
         match self.drop_at.take() {
             Some(DropAt::Remote(dir)) if !files.is_empty() => {
                 self.status = format!("Uploading {} to {dir}", plural(files.len(), "item"));
@@ -2395,7 +2726,7 @@ impl CyberTuxApp {
         }
         let ppp = ctx.pixels_per_point();
         let pos = crate::dnd::pointer_pos(frame).map(|(x, y)| egui::pos2(x / ppp, y / ppp));
-        if pos.is_some_and(|p| self.settings.local_pane && self.local.rect.contains(p)) {
+        if pos.is_some_and(|p| self.two_sides() && self.local.rect.contains(p)) {
             return DropAt::Local;
         }
         let folder = pos.and_then(|p| self.drop_targets.iter().find(|(r, _)| r.contains(p)).map(|(_, d)| d.clone()));
@@ -2441,6 +2772,7 @@ impl eframe::App for CyberTuxApp {
         self.from_macos(ctx);
         self.handle_events();
         self.poll_edits(false);
+        self.note_unfinished(false);
         self.closing(ctx);
         #[cfg(target_os = "macos")]
         crate::mac::busy(if self.queue.active_count() > 0 {
@@ -2465,6 +2797,12 @@ impl eframe::App for CyberTuxApp {
         }
         #[cfg(target_os = "macos")]
         control_click(&mut raw.events, &mut self.control_held);
+        // Tab goes to the other shore, not from button to button.
+        if self.settings.ocean() && id == ViewportId::ROOT && self.focus == Focus::Nowhere && !self.modal_open() && !egui::Popup::is_any_open(ctx) {
+            let tab = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Tab, modifiers, .. } if !modifiers.command && !modifiers.alt);
+            self.future.tab_key |= raw.events.iter().any(|e| tab(e) && matches!(e, egui::Event::Key { pressed: true, .. }));
+            raw.events.retain(|e| !tab(e));
+        }
         let mut down: Vec<egui::PointerButton> = Vec::new();
         let split = raw.events.iter().position(|e| match e {
             egui::Event::PointerButton { button, pressed: true, .. } => {
@@ -2489,57 +2827,26 @@ impl eframe::App for CyberTuxApp {
             self.reload_shared();
         }
         self.focused = focused;
+        self.note_text_size(ctx);
+        self.note_title();
         let mut acts: Vec<Action> = std::mem::take(&mut self.pending_actions);
         // Keys first, for what was on screen when they were pressed: an Enter that closes a
         // dialog or leaves a text field must not also open the selected file.
         self.take_keys(ctx);
-        self.keyboard(ctx, &mut acts);
-        self.note_picked(ctx);
-        self.desktop_drops(ctx, frame);
-
-        egui::Panel::top("menubar").frame(egui::Frame::new().fill(bg()).inner_margin(egui::Margin::symmetric(4, 2))).show(ui, |ui| {
-            self.menu_bar(ui, &mut acts);
-        });
-        egui::Panel::top("toolbar")
-            .frame(egui::Frame::new().fill(toolbar_bg()).inner_margin(egui::Margin::symmetric(6, 4)).stroke(Stroke::new(1.0, border())))
-            .show(ui, |ui| {
-                self.toolbar(ui, &mut acts);
+        if self.settings.ocean() {
+            self.note_picked(ctx);
+            self.desktop_drops(ctx, frame);
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                self.future_ui(ui, &mut acts);
+                self.drop_hint(ui);
             });
-        let two = self.settings.local_pane;
-        let bar = egui::Frame::new().fill(bg()).inner_margin(egui::Margin::symmetric(6, 4));
-        if !two {
-            egui::Panel::top("pathbar").frame(bar).show(ui, |ui| self.path_bar(ui, &mut acts));
-        }
-        egui::Panel::bottom("statusbar")
-            .frame(egui::Frame::new().fill(toolbar_bg()).inner_margin(egui::Margin::symmetric(8, 3)).stroke(Stroke::new(1.0, border())))
-            .show(ui, |ui| {
-                self.status_bar(ui);
-            });
-        if two {
-            let w = ui.available_width();
-            let r = egui::Panel::left("local_files")
-                .resizable(true)
-                .default_size(w * 0.42)
-                .size_range(220.0..=(w - 330.0).max(221.0))
-                .frame(egui::Frame::new().fill(bg()))
-                .show(ui, |ui| self.local_pane(ui, &mut acts));
-            self.local.rect = r.response.rect;
         } else {
-            self.local.rect = egui::Rect::NOTHING;
+            self.keyboard(ctx, &mut acts);
+            self.note_picked(ctx);
+            self.desktop_drops(ctx, frame);
+            self.classic_ui(ui, &mut acts);
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(bg())).show(ui, |ui| {
-            if two {
-                egui::Panel::top("pathbar2").frame(bar).show(ui, |ui| self.path_bar(ui, &mut acts));
-            }
-            match self.view {
-                View::Bookmarks => self.bookmark_list(ui, &mut acts, false),
-                View::History => self.bookmark_list(ui, &mut acts, true),
-                View::Browser => self.browser(ui, &mut acts),
-            }
-            self.drop_hint(ui);
-        });
-
-        self.local_drag(ctx, &mut acts);
+        self.drag_outside(ctx, frame);
         self.dialogs(ctx, &mut acts);
         self.transfers_window(ctx);
         self.local_poll();

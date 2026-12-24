@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// The themes, one of them ticked.
+pub(super) fn theme_menu(ui: &mut egui::Ui, now: store::Theme, acts: &mut Vec<Action>) {
+    ui.set_min_width(120.0);
+    for t in store::Theme::ALL {
+        if ui.radio(now == t, t.label()).on_hover_text(t.note()).clicked() {
+            if now != t {
+                acts.push(Action::SetTheme(t));
+            }
+            ui.close();
+        }
+    }
+}
+
 impl CyberTuxApp {
     /// Note what the menus are about. While one is open that stays the same.
     pub(super) fn note_picked(&mut self, ctx: &egui::Context) {
@@ -57,11 +70,18 @@ impl CyberTuxApp {
                     acts.push(Action::Duplicate(sel.to_vec()));
                 }
                 ui.separator();
-                if item(ui, file.is_some(), "Edit With Default Editor", "") {
+                if item(ui, file.is_some(), &self.edit_label(), "") {
                     acts.extend(file.clone().map(Action::Edit));
                 }
-                if item(ui, one.is_some(), "Info", "Alt+Enter") {
-                    acts.extend(one.clone().map(Action::Info));
+                if item(ui, !sel.is_empty(), "Info", "Alt+Enter") {
+                    acts.push(Action::Info(sel.to_vec()));
+                }
+                let ssh = self.session.as_ref().filter(|s| server && s.bm.protocol == Protocol::Sftp);
+                if item(ui, ssh.is_some() || local, "Open Terminal Here", "") {
+                    acts.extend(ssh.map(|s| Action::Terminal(one.as_ref().filter(|e| e.is_dir).map_or(&s.cwd, |e| &e.path).clone())));
+                    if local {
+                        acts.push(Action::LocalTerminal(self.local.dir.clone()));
+                    }
                 }
                 ui.separator();
                 if item(ui, !sel.is_empty(), "Download", "Alt+Down") {
@@ -133,12 +153,25 @@ impl CyberTuxApp {
                     acts.push(Action::ToggleLocal);
                     ui.close();
                 }
+                ui.menu_button("Text Size", |ui| {
+                    if item(ui, true, "Larger", "Ctrl+Plus") {
+                        self.set_text_size(self.settings.text_size + 0.1);
+                    }
+                    if item(ui, true, "Smaller", "Ctrl+-") {
+                        self.set_text_size(self.settings.text_size - 0.1);
+                    }
+                    if item(ui, true, "Normal", "Ctrl+0") {
+                        self.set_text_size(1.0);
+                    }
+                });
                 ui.menu_button("Appearance", |ui| {
+                    ui.menu_button("Themes", |ui| theme_menu(ui, self.settings.theme, acts));
+                    ui.separator();
                     for a in [store::Appearance::System, store::Appearance::Light, store::Appearance::Dark] {
                         if ui.radio(self.settings.appearance == a, a.label()).clicked() {
                             self.settings.appearance = a;
-                            apply_style(ui.ctx(), a);
                             self.save_settings();
+                            self.use_settings();
                             ui.close();
                         }
                     }
@@ -186,6 +219,9 @@ impl CyberTuxApp {
                 if item(ui, bm.is_some(), "Delete Bookmark", "") {
                     acts.extend(bm.map(Action::DeleteBookmark));
                 }
+                if item(ui, true, "Import From Other Programs…", "") {
+                    acts.push(Action::Import);
+                }
                 ui.separator();
                 ui.menu_button("History", |ui| {
                     ui.set_min_width(220.0);
@@ -207,7 +243,16 @@ impl CyberTuxApp {
                 if !self.bookmarks.is_empty() {
                     ui.separator();
                     egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                        for b in &self.bookmarks {
+                        for f in self.bookmark_folders() {
+                            ui.menu_button(f.replace('/', " › "), |ui| {
+                                for b in self.bookmarks.iter().filter(|b| b.folder == f) {
+                                    if ui.button(b.display_name()).clicked() {
+                                        acts.push(Action::Connect(b.clone()));
+                                    }
+                                }
+                            });
+                        }
+                        for b in self.bookmarks.iter().filter(|b| b.folder.is_empty()) {
                             if ui.button(b.display_name()).clicked() {
                                 acts.push(Action::Connect(b.clone()));
                             }
@@ -300,19 +345,35 @@ impl CyberTuxApp {
                 acts.push(if local { Action::LocalRefresh } else { Action::Refresh });
             }
             let file = one.clone().filter(|e| !e.is_dir);
-            if room > 780.0 && tool_button(ui, Icon::Pencil, "Edit", file.is_some()).clicked() {
-                acts.extend(file.map(Action::Edit));
+            let (edit, sync) = (room > 860.0, room > 780.0);
+            if edit && tool_button(ui, Icon::Pencil, "Edit", file.is_some()).clicked() {
+                acts.extend(file.clone().map(Action::Edit));
             }
             if tool_button(ui, Icon::Upload, "Upload", browsing).clicked() {
                 acts.extend(self.upload_action());
             }
-            if room > 720.0 && tool_button(ui, Icon::Sync, "Synchronize", browsing).clicked() {
-                acts.push(Action::Synchronize(one.filter(|e| e.is_dir)));
+            if tool_button(ui, Icon::Download, "Download", browsing && !sel.is_empty()).clicked() {
+                acts.push(Action::Download(sel.to_vec()));
+            }
+            let folder = one.filter(|e| e.is_dir);
+            if sync && tool_button(ui, Icon::Sync, "Synchronize", browsing).clicked() {
+                acts.push(Action::Synchronize(folder.clone()));
             }
             let active = self.queue.active_count();
             let tlabel = if active > 0 { format!("Transfers ({active})") } else { "Transfers".into() };
             if tool_button(ui, Icon::Transfers, &tlabel, true).clicked() {
                 acts.push(Action::ShowTransfers);
+            }
+            if !edit {
+                let more = tool_button(ui, Icon::Caret, "More", true);
+                egui::Popup::menu(&more).show(|ui| {
+                    if ui.add_enabled(file.is_some(), egui::Button::new("Edit")).clicked() {
+                        acts.extend(file.map(Action::Edit));
+                    }
+                    if !sync && ui.add_enabled(browsing, egui::Button::new("Synchronize…")).clicked() {
+                        acts.push(Action::Synchronize(folder));
+                    }
+                });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if tool_button(ui, Icon::Eject, "Disconnect", connected || self.connecting.is_some()).clicked() {
@@ -340,6 +401,25 @@ impl CyberTuxApp {
                     ui.close();
                 }
             }
+            // Servers with a name in the configuration of ssh.
+            let id = Id::unique("ssh names");
+            let now = ui.ctx().cumulative_pass_nr();
+            let kept: Option<(u64, Arc<Vec<String>>)> = ui.data(|d| d.get_temp(id));
+            let names = match kept {
+                Some((n, v)) if n + 2 >= now => v,
+                _ => Arc::new(crate::ssh_config::names()),
+            };
+            ui.data_mut(|d| d.insert_temp(id, (now, names.clone())));
+            if !names.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("From ~/.ssh/config").small().color(muted()));
+                for n in names.iter().take(100) {
+                    if ui.button(n).clicked() {
+                        acts.push(Action::QuickConnect(format!("sftp://{n}")));
+                        ui.close();
+                    }
+                }
+            }
         });
     }
 
@@ -350,11 +430,11 @@ impl CyberTuxApp {
         let folder = one.clone().filter(|e| e.is_dir);
         let Some(s) = &self.session else { return };
         let perms = s.remote.supports_permissions();
-        if ui.add_enabled(file.is_some(), egui::Button::new("Edit With Default Editor")).clicked() {
+        if ui.add_enabled(file.is_some(), egui::Button::new(self.edit_label())).clicked() {
             acts.extend(file.clone().map(Action::Edit));
         }
-        if ui.add_enabled(one.is_some(), egui::Button::new(if perms { "Info / Permissions" } else { "Info" })).clicked() {
-            acts.extend(one.clone().map(Action::Info));
+        if ui.add_enabled(!sel.is_empty(), egui::Button::new(if perms { "Info / Permissions" } else { "Info" })).clicked() {
+            acts.push(Action::Info(sel.to_vec()));
         }
         ui.separator();
         if ui.add_enabled(!sel.is_empty(), egui::Button::new("Download")).clicked() {
@@ -409,10 +489,13 @@ impl CyberTuxApp {
             None => ui.add(egui::Button::new(self.paste_label("Paste".into())).shortcut_text(keys("Ctrl+V"))),
         };
         if paste.clicked() {
-            acts.push(Action::Paste(folder.map(|e| e.path).unwrap_or_else(|| s.cwd.clone())));
+            acts.push(Action::Paste(folder.clone().map(|e| e.path).unwrap_or_else(|| s.cwd.clone())));
         }
         ui.separator();
         self.copy_url_menu(ui, acts, one.as_ref());
+        if s.bm.protocol == Protocol::Sftp && ui.button("Open Terminal Here").clicked() {
+            acts.push(Action::Terminal(folder.map(|e| e.path).unwrap_or_else(|| s.cwd.clone())));
+        }
         if ui.button("Refresh").clicked() {
             acts.push(Action::Refresh);
         }

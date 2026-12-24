@@ -48,11 +48,12 @@ fn new_copy_dir() -> std::io::Result<PathBuf> {
 /// Delete copies from long ago.
 pub(super) fn clean_old_copies() {
     let age = |p: &Path| p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
-    for dir in std::fs::read_dir(copies_dir()).into_iter().flatten().flatten().map(|e| e.path()) {
+    let all = [copies_dir(), crate::copy::copies_dir(), super::future::kept_dir(), super::out::dragged_dir()];
+    for dir in all.iter().flat_map(std::fs::read_dir).flatten().flatten().map(|e| e.path()) {
         let files = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path());
         let youngest = files.chain([dir.clone()]).map(|p| age(&p)).min().unwrap_or_default();
         if youngest > Duration::from_secs(KEEP_DAYS * 86_400) {
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&dir).or_else(|_| std::fs::remove_file(&dir));
         }
     }
 }
@@ -61,6 +62,20 @@ impl CyberTuxApp {
     /// Download a file to a temporary place and open it in an editor.
     pub(super) fn edit(&mut self, e: RemoteEntry) {
         let Some(remote) = self.session.as_ref().map(|s| s.remote.clone()) else { return };
+        // It's open already: a second copy would only overwrite the first one's changes.
+        self.poll_edits(true);
+        if let Some(i) = self.edits.iter().position(|w| w.remote_path == e.path && Arc::ptr_eq(&w.remote, &remote) && w.local.is_file()) {
+            let w = &self.edits[i];
+            let same = std::fs::metadata(&w.local).ok().map(|m| m.len()) == e.size;
+            if same || w.pending() {
+                let (p, editor, send) = (w.local.clone(), self.settings.editor.clone(), self.send());
+                std::thread::spawn(move || edit_file(&p, &editor).map_err(|e| send(Event::Tell(e, true))));
+                self.status = format!("{} is open already", e.name);
+                return;
+            }
+            // Somebody else changed it on the server: get that one.
+            self.edits.remove(i);
+        }
         let dir = match new_copy_dir() {
             Ok(d) => d,
             Err(e) => {
@@ -71,11 +86,12 @@ impl CyberTuxApp {
         let local = dir.join(local_name(&e.name));
         self.edit_copies.push(dir.clone());
         let send = self.send();
+        let editor = self.settings.editor.trim().to_string();
         let (copy, path, r) = (local.clone(), e.path.clone(), remote.clone());
         let on_done: Box<dyn FnOnce() + Send> = Box::new(move || {
             // Noted before the editor opens, so even a very quick save is seen.
             let mtime = std::fs::metadata(&copy).and_then(|m| m.modified()).ok();
-            match edit_file(&copy) {
+            match edit_file(&copy, &editor) {
                 Ok(()) => send(Event::EditReady { local: copy, path, remote: r, mtime }),
                 Err(e) => send(Event::Tell(e, true)),
             }
@@ -111,6 +127,52 @@ impl CyberTuxApp {
         }
     }
 
+    /// "Edit With Kate", or the usual when no editor was chosen.
+    pub(super) fn edit_label(&self) -> String {
+        match editor_name(&self.settings.editor) {
+            Some(n) => format!("Edit With {n}"),
+            None => "Edit With Default Editor".into(),
+        }
+    }
+
+    /// The files that are open in an editor, and a way to stop with them.
+    pub(super) fn edits_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(260.0);
+        ui.label(RichText::new("These are uploaded whenever you save them.").small().color(muted()));
+        ui.separator();
+        let mut stop = None;
+        for w in &self.edits {
+            ui.menu_button(file_name(&w.remote_path), |ui| {
+                ui.label(RichText::new(&w.remote_path).small().color(muted()));
+                if ui.button("Open Again").clicked() {
+                    let (p, editor, send) = (w.local.clone(), self.settings.editor.clone(), self.send());
+                    std::thread::spawn(move || edit_file(&p, &editor).map_err(|e| send(Event::Tell(e, true))));
+                }
+                if ui.button("Stop Uploading It").clicked() {
+                    stop = Some(w.local.clone());
+                }
+            });
+        }
+        self.pending_actions.extend(stop.map(Action::StopEdit));
+        if self.edits.len() > 1 {
+            ui.separator();
+            if ui.button("Stop With All of Them").clicked() {
+                self.pending_actions.extend(self.edits.iter().map(|w| Action::StopEdit(w.local.clone())));
+            }
+        }
+    }
+
+    /// Forget about a file. Its copy goes when everything in it is on the server.
+    pub(super) fn stop_edit(&mut self, i: usize) {
+        self.poll_edits(true);
+        let w = self.edits.remove(i);
+        if w.pending() {
+            // It may still be open: what was changed is the user's now.
+            self.edit_copies.retain(|d| Some(d.as_path()) != w.local.parent());
+        }
+        self.say(format!("Changes to {} are no longer uploaded", file_name(&w.remote_path)));
+    }
+
     /// Stop uploading files that are saved in an editor.
     pub(super) fn stop_editing(&mut self) {
         // What the user still has open is theirs now: don't delete it.
@@ -126,6 +188,11 @@ impl CyberTuxApp {
             let _ = std::fs::remove_dir_all(d);
         }
         let _ = std::fs::remove_dir(copies_dir()); // only when it's empty
+        for t in &self.future.told {
+            if let Some(future::Undo::Deleted { kept, .. }) = &t.undo {
+                let _ = std::fs::remove_dir_all(kept);
+            }
+        }
     }
 
     /// Open a file with the program that belongs to it.
@@ -170,7 +237,10 @@ fn is_text(p: &Path) -> bool {
 
 /// Open a file in an editor. It comes from a server, so it's never started: scripts and
 /// programs would run.
-pub(super) fn edit_file(p: &Path) -> Result<(), String> {
+pub(super) fn edit_file(p: &Path, editor: &str) -> Result<(), String> {
+    if !editor.is_empty() {
+        return with_editor(p, editor);
+    }
     let script = cfg!(windows) && SCRIPTS.contains(&ext(&shown_name(p)).as_str());
     if script || is_text(p) {
         return open_text(p);
@@ -179,6 +249,60 @@ pub(super) fn edit_file(p: &Path) -> Result<(), String> {
         return Err(format!("“{}” is a program, which can't be edited.", shown_name(p)));
     }
     edit_document(p)
+}
+
+/// A command as it's typed: a program, maybe with options. Quotes keep words together.
+fn words_of(s: &str) -> Vec<String> {
+    if Path::new(s.trim()).exists() {
+        return vec![s.trim().to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    for c in s.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, c) if c.is_whitespace() => out.extend(word.take()),
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(word);
+    out
+}
+
+/// How an editor is called: "Kate", "Code".
+fn editor_name(editor: &str) -> Option<String> {
+    let first = words_of(editor).into_iter().next()?;
+    let stem = Path::new(&first).file_stem()?.to_string_lossy().into_owned();
+    let mut c = stem.chars();
+    Some(c.next()?.to_uppercase().chain(c).collect())
+}
+
+/// Editors that run in a terminal.
+#[cfg(not(any(windows, target_os = "macos")))]
+const IN_TERMINAL: [&str; 12] = ["vim", "nvim", "vi", "nano", "micro", "hx", "helix", "ne", "joe", "mcedit", "kak", "ed"];
+
+fn with_editor(p: &Path, editor: &str) -> Result<(), String> {
+    let mut words = words_of(editor);
+    let fail = |e: String| format!("Could not start your editor “{editor}”: {e}. You can choose another one in Preferences.");
+    let Some(program) = words.first().cloned() else { return Err(fail("it's empty".into())) };
+    #[cfg(target_os = "macos")]
+    if program.ends_with(".app") {
+        let out = std::process::Command::new("/usr/bin/open").arg("-a").arg(&program).arg(p).output().map_err(|e| fail(e.to_string()))?;
+        return if out.status.success() { Ok(()) } else { Err(fail("it couldn't open the file".into())) };
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if IN_TERMINAL.contains(&shown_name(Path::new(&program)).as_str()) {
+        words.push(p.to_string_lossy().into_owned());
+        return terminal::run_in_terminal(p.parent(), &words);
+    }
+    let mut child = std::process::Command::new(&program).args(words.drain(1..)).arg(p).stdin(std::process::Stdio::null()).spawn().map_err(|e| fail(e.to_string()))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -428,6 +552,15 @@ mod tests {
         assert_eq!(cmd("\"/opt/My Editor/run\" --title \"100%% \\\"x\\\"\"").unwrap(), ["/opt/My Editor/run", "--title", "100% \"x\"", "/tmp/a b.txt"]);
         assert_eq!(desktop_command("[Desktop Entry]\nExec=nano %F\nTerminal=true\n", "x"), None);
         assert_eq!(desktop_command("[Desktop Entry]\nName=x\n", "x"), None);
+    }
+
+    #[test]
+    fn typed_editor() {
+        assert_eq!(words_of("code --wait \"a b\" 'c d'"), ["code", "--wait", "a b", "c d"]);
+        assert_eq!(words_of("  "), Vec::<String>::new());
+        assert_eq!(editor_name("/opt/My Editor/kate.exe").as_deref(), None.or(Some("My")));
+        assert_eq!(editor_name("\"/opt/My Editor/kate.exe\" -n").as_deref(), Some("Kate"));
+        assert_eq!(editor_name(""), None);
     }
 
     #[test]

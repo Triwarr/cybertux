@@ -1,23 +1,20 @@
 //! SFTP backend built on russh + russh-sftp.
 //!
-//! Supports password, keyboard-interactive (password), private key (with optional
-//! passphrase) and ssh-agent authentication, with known_hosts verification.
+//! Connecting and logging in is in ssh.rs.
 
-use crate::known_hosts::{self, Verdict};
 use crate::model::{file_name, join_path, norm_path, Bookmark, RemoteEntry, SshAuth};
 use crate::names::Names;
-use crate::net::{is_connection_error, lost, KeyLocked, LoginRefused};
+use crate::net::{is_connection_error, lost};
 use crate::remote::{guard, Progress, STALL};
-use anyhow::{anyhow, bail, Result};
+use crate::ssh;
+use anyhow::{bail, Result};
 use futures::StreamExt;
-use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
-use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::PublicKey;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::File;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, SftpHandle, SftpString, StatusCode};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Host key problems surfaced to the UI so the user can decide.
@@ -44,50 +41,9 @@ impl std::fmt::Display for HostKeyIssue {
 
 impl std::error::Error for HostKeyIssue {}
 
-struct Handler {
-    host: String,
-    port: u16,
-    /// When set, accept exactly this key (user just approved it).
-    trusted: Option<PublicKey>,
-    issue: Arc<Mutex<Option<HostKeyIssue>>>,
-}
-
-impl client::Handler for Handler {
-    type Error = anyhow::Error;
-
-    async fn check_server_key(
-        &mut self,
-        server: &PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
-        let key = match server {
-            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
-            PublicKeyOrCertificate::Certificate(c) => PublicKey::from(c.public_key().clone()),
-        };
-        if let Some(t) = &self.trusted {
-            if *t == key {
-                return Ok(true);
-            }
-        }
-        let changed = match known_hosts::check(&self.host, self.port, &key) {
-            Verdict::Known => return Ok(true),
-            Verdict::Revoked => bail!("The key of {} is marked as revoked in known_hosts: it's no longer to be trusted.", self.host),
-            Verdict::Changed => true,
-            Verdict::Unknown => false,
-        };
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let (host, port) = (self.host.clone(), self.port);
-        *self.issue.lock().unwrap() = Some(if changed {
-            HostKeyIssue::Changed { host, port, fingerprint, key }
-        } else {
-            HostKeyIssue::Unknown { host, port, fingerprint, key }
-        });
-        Ok(false)
-    }
-}
-
 pub struct SftpRemote {
     sftp: SftpSession,
-    handle: Handle<Handler>,
+    line: ssh::Line,
     names: Names,
     pub home: String,
     /// `sftp://user@host:port`
@@ -132,7 +88,7 @@ pub struct Owner {
 
 impl SftpRemote {
     pub fn is_closed(&self) -> bool {
-        self.handle.is_closed() || self.dead.load(Ordering::Relaxed)
+        self.line.handle.is_closed() || self.dead.load(Ordering::Relaxed)
     }
 
     pub async fn reconnect(&self) -> Result<SftpRemote> {
@@ -142,7 +98,7 @@ impl SftpRemote {
 
     /// Close the connection.
     pub async fn close(&self) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.handle.disconnect(russh::Disconnect::ByApplication, "", "en")).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.line.handle.disconnect(russh::Disconnect::ByApplication, "", "en")).await;
         self.dead.store(true, Ordering::Relaxed);
     }
 
@@ -162,14 +118,7 @@ impl SftpRemote {
             self.dead.store(true, Ordering::Relaxed);
             return e.context("The connection to the server was lost");
         }
-        // "Permission denied: Permission denied"
-        match e.downcast_ref::<SftpError>() {
-            Some(SftpError::Status(s)) if s.error_message.trim().eq_ignore_ascii_case(&s.status_code.to_string()) => {
-                let short = s.status_code.to_string();
-                e.context(short)
-            }
-            _ => e,
-        }
+        e
     }
 
     fn entry(&self, path: String, name: String, md: &FileAttributes) -> RemoteEntry {
@@ -340,9 +289,7 @@ impl SftpRemote {
     /// OpenSSH 9 and later can copy files without sending them to us and back.
     async fn open_copier(&self) -> Option<RawSftpSession> {
         let open = async {
-            let channel = self.handle.channel_open_session().await.ok()?;
-            channel.request_subsystem(true, "sftp").await.ok()?;
-            let raw = RawSftpSession::new(channel.into_stream());
+            let raw = RawSftpSession::new(session(&self.line, &self.login.0, self.login.1.as_deref()).await.ok()?);
             raw.set_timeout(120);
             let version = raw.init().await.ok()?;
             (version.extensions.get("copy-data").map(String::as_str) == Some("1")).then_some(raw)
@@ -409,180 +356,44 @@ impl SftpRemote {
 
 /// Log in. This can take a while when an agent asks for confirmation, but not for ever.
 pub async fn connect(bm: &Bookmark, secret: Option<&str>, trusted: Option<PublicKey>) -> Result<SftpRemote> {
-    let limit = if bm.ssh_auth == SshAuth::Agent { 120 } else { 45 };
+    let limit = if matches!(bm.ssh_auth, SshAuth::Agent | SshAuth::Auto) { 120 } else { 60 };
     match tokio::time::timeout(Duration::from_secs(limit), log_in(bm, secret, trusted)).await {
         Ok(r) => r,
         Err(_) => Err(lost(format!("{} doesn't answer: connection timed out", bm.host.trim()))),
     }
 }
 
-async fn log_in(bm: &Bookmark, secret: Option<&str>, trusted: Option<PublicKey>) -> Result<SftpRemote> {
-    let host = bm.host.trim().to_string();
-    let port = if bm.port == 0 { 22 } else { bm.port };
-    let mut preferred = russh::Preferred::default();
-    preferred.key = known_hosts::preferred(&host, port, &preferred.key).into();
-    let config = client::Config {
-        inactivity_timeout: Some(Duration::from_secs(600)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        preferred,
-        ..Default::default()
-    };
-    let issue = Arc::new(Mutex::new(None));
-    let login = (bm.clone(), secret.map(String::from), trusted.clone());
-    let handler = Handler { host: host.clone(), port, trusted, issue: issue.clone() };
-
-    let connect = client::connect(Arc::new(config), (host.as_str(), port), handler);
-    let mut handle = match tokio::time::timeout(Duration::from_secs(20), connect).await {
-        Err(_) => return Err(lost(format!("Connection to {host}:{port} timed out"))),
-        Ok(Err(e)) => {
-            if let Some(i) = issue.lock().unwrap().take() {
-                return Err(i.into());
-            }
-            // That also goes for a name that can't be looked up: maybe there's no network now.
-            let network = is_connection_error(&e) || e.chain().any(|c| matches!(c.downcast_ref(), Some(russh::Error::IO(_))));
-            return Err(if network { lost(format!("Could not connect to {host}:{port}: {e}")) } else { e.context(format!("Could not connect to {host}:{port}")) });
-        }
-        Ok(Ok(h)) => h,
-    };
-
-    let user = if bm.username.trim().is_empty() {
-        std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "root".into())
-    } else {
-        bm.username.trim().to_string()
-    };
-
-    let ok = match bm.ssh_auth {
-        SshAuth::Password => {
-            let pw = secret.unwrap_or("");
-            auth_password(&mut handle, &user, pw).await
-        }
-        SshAuth::PrivateKey => {
-            let path = expand_tilde(bm.key_path.trim());
-            let passphrase = secret.filter(|s| !s.is_empty());
-            let key = keys::load_secret_key(&path, passphrase).map_err(|e| match e {
-                keys::Error::KeyIsEncrypted => KeyLocked("The private key is protected. Enter its passphrase.".into()).into(),
-                keys::Error::IO(_) => anyhow!("Could not load private key {path}: {e}"),
-                _ if passphrase.is_some() => KeyLocked("The passphrase of the private key isn't right.".into()).into(),
-                _ => anyhow!("Could not load private key {path}: {e}"),
-            })?;
-            auth_key(&mut handle, &user, key).await
-        }
-        SshAuth::Agent => auth_agent(&mut handle, &user).await,
-    };
-    // A connection that's lost at this point looks like a refusal.
-    if !matches!(ok, Ok(true)) && handle.is_closed() {
-        return Err(lost(format!("{host} closed the connection during login")));
+/// Start the server's SFTP program: as the user who logged in, or as root.
+async fn session(line: &ssh::Line, bm: &Bookmark, secret: Option<&str>) -> Result<Box<dyn ssh::Io>> {
+    if bm.root {
+        return ssh::as_root(line, bm.host.trim(), secret).await;
     }
-    if !ok? {
-        let why = match bm.ssh_auth {
-            SshAuth::Password => "check your username and password",
-            SshAuth::PrivateKey => "the server doesn't accept this key",
-            SshAuth::Agent => "the server doesn't accept any key of the SSH agent",
-        };
-        return Err(LoginRefused(format!("Authentication failed for {user}@{host}: {why}")).into());
-    }
-
-    let channel = handle.channel_open_session().await?;
+    let channel = line.handle.channel_open_session().await?;
     channel.request_subsystem(true, "sftp").await?;
-    let sftp = SftpSession::new(channel.into_stream()).await.map_err(|e| anyhow::Error::from(e).context("The server did not start SFTP"))?;
+    Ok(Box::new(channel.into_stream()))
+}
+
+async fn log_in(bm: &Bookmark, secret: Option<&str>, trusted: Option<PublicKey>) -> Result<SftpRemote> {
+    let host = bm.host.trim();
+    let line = ssh::open(bm, secret, trusted.clone()).await?;
+    let sftp = SftpSession::new(session(&line, bm, secret).await?).await.map_err(|e| anyhow::Error::from(e).context("The server did not start SFTP"))?;
     sftp.set_timeout(120);
     let names = Names::default();
     let home = sftp.canonicalize(".").await.map(|p| norm_path(&names.decode(p.as_bytes()))).unwrap_or_else(|_| "/".into());
-    let id = format!("sftp://{user}@{host}:{port}");
+    let id = format!("sftp://{}@{host}:{}", line.user, if bm.port == 0 { 22 } else { bm.port });
     Ok(SftpRemote {
         sftp,
-        handle,
+        line,
         names,
         home,
         id,
-        login,
+        login: (bm.clone(), secret.map(String::from), trusted),
         no_dates: Default::default(),
         no_temp: Default::default(),
         dead: Default::default(),
         successor: Default::default(),
         copier: Default::default(),
     })
-}
-
-async fn auth_key(handle: &mut Handle<Handler>, user: &str, key: keys::PrivateKey) -> Result<bool> {
-    let hash = handle.best_supported_rsa_hash().await?.flatten();
-    Ok(handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await?.success())
-}
-
-async fn auth_password(handle: &mut Handle<Handler>, user: &str, pw: &str) -> Result<bool> {
-    match handle.authenticate_password(user, pw).await? {
-        AuthResult::Success => return Ok(true),
-        AuthResult::Failure { .. } => {}
-    }
-    // Many servers (PAM) only allow keyboard-interactive: answer every prompt with the password.
-    let mut resp = match handle.authenticate_keyboard_interactive_start(user, None).await {
-        Ok(r) => r,
-        Err(_) => return Ok(false),
-    };
-    for _ in 0..5 {
-        match resp {
-            KeyboardInteractiveAuthResponse::Success => return Ok(true),
-            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
-            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let answers = prompts.iter().map(|_| pw.to_string()).collect();
-                resp = handle.authenticate_keyboard_interactive_respond(answers).await?;
-            }
-        }
-    }
-    Ok(false)
-}
-
-#[cfg(unix)]
-async fn connect_agent() -> Result<keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>> {
-    Ok(keys::agent::client::AgentClient::connect_env()
-        .await
-        .map_err(|e| anyhow!("Could not reach ssh-agent (is SSH_AUTH_SOCK set?): {e}"))?
-        .dynamic())
-}
-
-/// Windows: the OpenSSH agent service (named pipe) first, then PuTTY's Pageant.
-#[cfg(windows)]
-async fn connect_agent() -> Result<keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>> {
-    use keys::agent::client::AgentClient;
-    let pipe = std::env::var("SSH_AUTH_SOCK").unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".into());
-    if let Ok(a) = AgentClient::connect_named_pipe(&pipe).await {
-        if a_has_keys(a.dynamic()).await.is_some() {
-            return Ok(AgentClient::connect_named_pipe(&pipe).await.map_err(|e| anyhow!("{e}"))?.dynamic());
-        }
-    }
-    match AgentClient::connect_pageant().await {
-        Ok(a) => Ok(a.dynamic()),
-        Err(e) => bail!("Could not reach an SSH agent (Windows OpenSSH agent service or Pageant): {e}"),
-    }
-}
-
-#[cfg(windows)]
-async fn a_has_keys(mut a: keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>) -> Option<()> {
-    match a.request_identities().await {
-        Ok(ids) if !ids.is_empty() => Some(()),
-        _ => None,
-    }
-}
-
-async fn auth_agent(handle: &mut Handle<Handler>, user: &str) -> Result<bool> {
-    let mut agent = connect_agent().await?;
-    let ids = agent.request_identities().await?;
-    if ids.is_empty() {
-        bail!("ssh-agent has no keys loaded (run ssh-add)");
-    }
-    let hash = handle.best_supported_rsa_hash().await?.flatten();
-    for id in ids {
-        let key = match id {
-            keys::agent::AgentIdentity::PublicKey { key, .. } => key,
-            _ => continue,
-        };
-        if let Ok(r) = handle.authenticate_publickey_with(user, key, hash, &mut agent).await {
-            if r.success() {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 pub fn expand_tilde(p: &str) -> String {

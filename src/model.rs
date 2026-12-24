@@ -97,6 +97,8 @@ impl Protocol {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SshAuth {
+    /// Like `ssh`: the keys there are, then a password.
+    Auto,
     #[default]
     Password,
     PrivateKey,
@@ -106,6 +108,7 @@ pub enum SshAuth {
 impl SshAuth {
     pub fn label(self) -> &'static str {
         match self {
+            SshAuth::Auto => "Automatic (key or password)",
             SshAuth::Password => "Password",
             SshAuth::PrivateKey => "Private key file",
             SshAuth::Agent => "SSH agent",
@@ -154,6 +157,20 @@ pub struct Bookmark {
     /// this computer's; otherwise minutes ahead of UTC.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub timezone: String,
+    /// SFTP: servers to go through ("user@gate:22", several with a comma). Empty: what
+    /// ~/.ssh/config says; "none": go there directly.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jump: String,
+    /// SFTP: work as root, with sudo.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub root: bool,
+    /// The folder of the list of bookmarks that it's in ("Clients/Shops").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn yes() -> bool {
@@ -170,7 +187,7 @@ impl Default for Bookmark {
             port: 22,
             username: String::new(),
             path: String::new(),
-            ssh_auth: SshAuth::Password,
+            ssh_auth: SshAuth::Auto,
             key_path: String::new(),
             region: String::new(),
             project: String::new(),
@@ -180,6 +197,9 @@ impl Default for Bookmark {
             accept_invalid_certs: false,
             save_secret: true,
             timezone: String::new(),
+            jump: String::new(),
+            root: false,
+            folder: String::new(),
         }
     }
 }

@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.8.0 (24 December 2026)
+
+**Never overwrite by accident**
+- When a file exists already, CyberTux asks what to do and shows the size and date of both. Choose
+  Replace, Keep Both or Skip, for one file or for all of them.
+
+**Several servers in one window**
+- **Tabs**: connect to a second server and it opens next to the first. Ctrl+Tab goes to the next one.
+- **Copy straight from one server to another**: drag files onto the other tab, or use Copy or Cut
+  here and Paste there.
+
+**Drag files out**
+- Drag files and folders from CyberTux to your desktop, your file manager or another program.
+
+**Bring your sites along**
+- **Bookmark → Import From Other Programs…** takes over your sites from FileZilla, WinSCP and Cyberduck.
+- CyberTux uses your `~/.ssh/config`: type the short name of a server and it knows the rest. Jump
+  hosts and proxy commands work too.
+- Bookmarks can be sorted into folders.
+
+**For the daily work**
+- **Your own editor**: choose the program for Edit in Preferences.
+- **Open Terminal Here**, for a folder on your computer or on an SFTP server.
+- **Work as root**: with “Work as root (sudo)” in an SFTP bookmark you can change files that belong to the
+  system.
+- Permissions and Info for several files at once, and for everything inside a folder.
+- Transfers that weren't finished are still there after a restart, ready to go on.
+- Type a folder in the path bar to go there. There's a Download button in the toolbar, and what
+  doesn't fit in a small window is under More.
+- **Text Size** makes everything larger or smaller (View menu, or Ctrl and + or −).
+- When you synchronize with deletions, the button says how many files will be deleted.
+
+**A new theme: Ocean** (View → Appearance → Themes)
+- A completely different layout, with your computer on one shore and the server on the other.
+  Pick up files, carry them across and see them travel. Classic stays the default.
+
+**Fixed**
+- Errors when connecting say what to check, in plain words.
+- “Save in system keyring” is no longer ticked by itself.
+- Pasting files copied in PCManFM works.
+- The list of local files notices changes made by other programs.
+- Opening a file for editing twice no longer makes a second copy.
+
 ## 0.7.0 (23 December 2026)
 
 **CyberTux for Mac.** Everything that works on Linux and Windows works there too, and it feels at

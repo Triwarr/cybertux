@@ -32,11 +32,23 @@ pub(super) fn tool_button(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: b
     resp
 }
 
-pub(super) fn apply_style(ctx: &egui::Context, pref: store::Appearance) {
+/// A question in front of everything else.
+pub(super) fn modal(id: Id) -> Modal {
+    let m = Modal::new(id);
+    if !icons::pal::is_future() {
+        return m;
+    }
+    let shadow = egui::Shadow { offset: [0, 8], blur: 30, spread: 0, color: Color32::from_black_alpha(60) };
+    m.frame(egui::Frame::new().fill(bg()).corner_radius(24).inner_margin(22).shadow(shadow)).backdrop_color(Color32::from_black_alpha(60))
+}
+
+pub(super) fn apply_style(ctx: &egui::Context, pref: store::Appearance, future: bool) {
+    icons::pal::set_future(future);
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         let dark = theme == egui::Theme::Dark;
         icons::pal::set_dark(dark);
         ctx.style_mut_of(theme, |s| {
+            *s = egui::Style { visuals: if dark { egui::Visuals::dark() } else { egui::Visuals::light() }, ..Default::default() };
             s.visuals.selection.bg_fill = select_bg();
             s.visuals.selection.stroke = Stroke::new(1.0, text());
             s.visuals.hyperlink_color = accent();
@@ -65,6 +77,9 @@ pub(super) fn apply_style(ctx: &egui::Context, pref: store::Appearance) {
             s.spacing.interact_size.y = 24.0;
             // File-manager behaviour: clicks on rows select rows, not label text.
             s.interaction.selectable_labels = false;
+            if future {
+                super::future::look::style(s, &super::future::look::Pal::new(dark));
+            }
         });
     }
     ctx.set_theme(match pref {

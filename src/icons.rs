@@ -297,28 +297,45 @@ pub mod pal {
         if dark() { dark_c } else { light }
     }
 
+    /// The new layout has its own colours: light and dark.
+    static FUTURE: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_future(f: bool) {
+        FUTURE.store(f, Ordering::Relaxed);
+    }
+    pub fn is_future() -> bool {
+        FUTURE.load(Ordering::Relaxed)
+    }
+    fn or_new(usual: Color32, light: u32, dark_c: u32) -> Color32 {
+        if !FUTURE.load(Ordering::Relaxed) {
+            return usual;
+        }
+        let c = if dark() { dark_c } else { light };
+        Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+    }
+
     /// Window / list background.
-    pub fn bg() -> Color32 { pick(Color32::WHITE, Color32::from_rgb(0x1f, 0x1f, 0x1f)) }
+    pub fn bg() -> Color32 { or_new(pick(Color32::WHITE, Color32::from_rgb(0x1f, 0x1f, 0x1f)), 0xFFFFFF, 0x2E2D32) }
     /// Main text.
-    pub fn text() -> Color32 { pick(Color32::from_gray(20), Color32::from_gray(230)) }
+    pub fn text() -> Color32 { or_new(pick(Color32::from_gray(20), Color32::from_gray(230)), 0x10292D, 0xF1F0EC) }
     /// Secondary text.
-    pub fn muted() -> Color32 { pick(Color32::from_gray(0x60), Color32::from_gray(0xa8)) }
-    pub fn disabled() -> Color32 { pick(Color32::from_gray(175), Color32::from_gray(95)) }
-    pub fn edge() -> Color32 { pick(Color32::from_gray(140), Color32::from_gray(150)) }
+    pub fn muted() -> Color32 { or_new(pick(Color32::from_gray(0x60), Color32::from_gray(0xa8)), 0x42585B, 0xA8B9B8) }
+    pub fn disabled() -> Color32 { or_new(pick(Color32::from_gray(175), Color32::from_gray(95)), 0xA3B1B2, 0x5E6566) }
+    pub fn edge() -> Color32 { or_new(pick(Color32::from_gray(140), Color32::from_gray(150)), 0x7E9193, 0x8A9797) }
     /// Accent for icons and links.
-    pub fn accent() -> Color32 { pick(Color32::from_rgb(0x00, 0x78, 0xd4), Color32::from_rgb(0x4c, 0xb0, 0xff)) }
+    pub fn accent() -> Color32 { or_new(pick(Color32::from_rgb(0x00, 0x78, 0xd4), Color32::from_rgb(0x4c, 0xb0, 0xff)), 0x2C6F6C, 0x5FB3AD) }
     /// Accent behind white text (buttons): same in both themes.
-    pub fn accent_fill() -> Color32 { Color32::from_rgb(0x00, 0x67, 0xc0) }
-    pub fn danger_fill() -> Color32 { Color32::from_rgb(0xc4, 0x2b, 0x1c) }
-    pub fn error() -> Color32 { pick(Color32::from_rgb(0xc4, 0x2b, 0x1c), Color32::from_rgb(0xff, 0x7b, 0x6e)) }
-    pub fn success() -> Color32 { pick(Color32::from_rgb(0x10, 0x7c, 0x10), Color32::from_rgb(0x6c, 0xcb, 0x5f)) }
-    pub fn select_bg() -> Color32 { pick(Color32::from_rgb(0xcc, 0xe8, 0xff), Color32::from_rgb(0x1d, 0x45, 0x6b)) }
-    pub fn hover_bg() -> Color32 { pick(Color32::from_rgb(0xe5, 0xf3, 0xff), Color32::from_rgb(0x2a, 0x34, 0x40)) }
-    pub fn hover_stroke() -> Color32 { pick(Color32::from_rgb(0x99, 0xd1, 0xff), Color32::from_rgb(0x3d, 0x6e, 0x9e)) }
-    pub fn toolbar_bg() -> Color32 { pick(Color32::from_rgb(0xf3, 0xf3, 0xf3), Color32::from_rgb(0x2b, 0x2b, 0x2b)) }
-    pub fn border() -> Color32 { pick(Color32::from_rgb(0xd9, 0xd9, 0xd9), Color32::from_rgb(0x40, 0x40, 0x40)) }
+    pub fn accent_fill() -> Color32 { or_new(Color32::from_rgb(0x00, 0x67, 0xc0), 0x10292D, 0x2C7A75) }
+    pub fn danger_fill() -> Color32 { or_new(Color32::from_rgb(0xc4, 0x2b, 0x1c), 0xA92F1B, 0xA92F1B) }
+    pub fn error() -> Color32 { or_new(pick(Color32::from_rgb(0xc4, 0x2b, 0x1c), Color32::from_rgb(0xff, 0x7b, 0x6e)), 0xA92F1B, 0xFF9A85) }
+    pub fn success() -> Color32 { or_new(pick(Color32::from_rgb(0x10, 0x7c, 0x10), Color32::from_rgb(0x6c, 0xcb, 0x5f)), 0x23774A, 0x7ED3A0) }
+    pub fn select_bg() -> Color32 { or_new(pick(Color32::from_rgb(0xcc, 0xe8, 0xff), Color32::from_rgb(0x1d, 0x45, 0x6b)), 0xBFE2DB, 0x2F5C5A) }
+    pub fn hover_bg() -> Color32 { or_new(pick(Color32::from_rgb(0xe5, 0xf3, 0xff), Color32::from_rgb(0x2a, 0x34, 0x40)), 0xE6F2EF, 0x3A3A40) }
+    pub fn hover_stroke() -> Color32 { or_new(pick(Color32::from_rgb(0x99, 0xd1, 0xff), Color32::from_rgb(0x3d, 0x6e, 0x9e)), 0xA6D3CB, 0x4FA79F) }
+    pub fn toolbar_bg() -> Color32 { or_new(pick(Color32::from_rgb(0xf3, 0xf3, 0xf3), Color32::from_rgb(0x2b, 0x2b, 0x2b)), 0xF1F4F3, 0x29282C) }
+    pub fn border() -> Color32 { or_new(pick(Color32::from_rgb(0xd9, 0xd9, 0xd9), Color32::from_rgb(0x40, 0x40, 0x40)), 0xDCE4E2, 0x3F3E44) }
     /// Row separators.
-    pub fn line() -> Color32 { pick(Color32::from_gray(235), Color32::from_gray(0x33)) }
+    pub fn line() -> Color32 { or_new(pick(Color32::from_gray(235), Color32::from_gray(0x33)), 0xE8EDEC, 0x3A393F) }
     /// Progress bar track.
-    pub fn track() -> Color32 { pick(Color32::from_gray(225), Color32::from_gray(0x44)) }
+    pub fn track() -> Color32 { or_new(pick(Color32::from_gray(225), Color32::from_gray(0x44)), 0xDCE6E3, 0x46454B) }
 }

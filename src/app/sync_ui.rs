@@ -378,7 +378,10 @@ fn review_ui(ui: &mut egui::Ui, d: &mut SyncDialog, did: &mut Did) {
                 (true, false) => ("  Synchronize and Keep Up to Date  ", true),
                 (false, _) => ("  Synchronize  ", t.ticked > 0),
             };
-            if (keep || !plan.items.is_empty()) && ui.add_enabled(enabled, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(accent_fill())).clicked() {
+            // Say it on the button when files will be deleted.
+            let gone = t.delete_here + t.delete_there;
+            let (label, fill) = if gone > 0 { (format!("{} and Delete {gone}  ", label.trim_end()), danger_fill()) } else { (label.to_string(), accent_fill()) };
+            if (keep || !plan.items.is_empty()) && ui.add_enabled(enabled, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill)).clicked() {
                 did.start = true;
             }
             did.back = ui.button("  Back  ").clicked();

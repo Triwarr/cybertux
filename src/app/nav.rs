@@ -6,7 +6,7 @@ use egui::Event as Ev;
 /// What was cut or copied, until it's pasted.
 pub(super) enum Clip {
     /// Items on the server they came from. `text` is what was put on the system clipboard.
-    Remote { remote: SharedRemote, items: Vec<RemoteEntry>, cut: bool, text: Option<String> },
+    Remote { remote: SharedRemote, from: String, items: Vec<RemoteEntry>, cut: bool, text: Option<String> },
     /// Files on this computer.
     Local(Vec<PathBuf>),
 }
@@ -134,7 +134,21 @@ pub(super) fn row_at(cursor: Option<usize>, len: usize, selected: impl Fn(usize)
 /// Files copied in the file manager (Nemo, Dolphin, Explorer…).
 pub(super) fn copied_files() -> Vec<PathBuf> {
     let files = arboard::Clipboard::new().and_then(|mut c| c.get().file_list());
-    files.unwrap_or_default().into_iter().filter(|p| p.is_absolute() && p.exists()).collect()
+    files.unwrap_or_default().into_iter().map(ended).filter(|p| p.is_absolute() && p.exists()).collect()
+}
+
+/// PCManFM ends its list of files with a NUL, which then sticks to the last name.
+fn ended(p: PathBuf) -> PathBuf {
+    match p.to_str() {
+        Some(s) if s.ends_with('\0') => PathBuf::from(s.trim_end_matches('\0')),
+        _ => p,
+    }
+}
+
+#[test]
+fn list_ending_with_nul() {
+    assert_eq!(ended("/tmp/a b.txt\0".into()), PathBuf::from("/tmp/a b.txt"));
+    assert_eq!(ended("/tmp/a".into()), PathBuf::from("/tmp/a"));
 }
 
 /// Put files on the clipboard, so they can also be pasted in the file manager.
@@ -155,7 +169,8 @@ impl CyberTuxApp {
     pub(super) fn paste_label(&self, label: String) -> String {
         let n = match &self.clipboard {
             Some(Clip::Local(v)) => v.len(),
-            _ => self.clip_items().map_or(0, |(v, _)| v.len()),
+            Some(Clip::Remote { items, .. }) => items.len(),
+            None => 0,
         };
         if n > 0 { format!("{label} ({})", plural(n, "item")) } else { label }
     }
@@ -174,9 +189,9 @@ impl CyberTuxApp {
         let what = plural(items.len(), "item");
         self.status = match cut {
             true => format!("Cut {what}. Open the destination folder and choose Paste ({}).", keys("Ctrl+V")),
-            false => format!("Copied {what}. Paste ({}) makes a copy in the folder that's open.", keys("Ctrl+V")),
+            false => format!("Copied {what}. Paste ({}) makes a copy in the folder that's open, also in another tab.", keys("Ctrl+V")),
         };
-        self.clipboard = Some(Clip::Remote { remote: s.remote.clone(), items, cut, text });
+        self.clipboard = Some(Clip::Remote { remote: s.remote.clone(), from: s.bm.display_name(), items, cut, text });
     }
 
     pub(super) fn clip_local(&mut self, files: Vec<PathBuf>) {
@@ -205,6 +220,13 @@ impl CyberTuxApp {
                 let v = v.clone();
                 self.upload(v, dest);
             }
+            (None, Some(Clip::Remote { remote, from, items, cut, .. })) => {
+                let (remote, from, items, cut) = (remote.clone(), from.clone(), items.clone(), *cut);
+                if cut {
+                    self.clipboard = None;
+                }
+                self.copy_from(&remote, from, items, dest, cut);
+            }
             _ => {
                 self.clipboard = None;
                 self.say("There's nothing to paste".into());
@@ -227,12 +249,12 @@ impl CyberTuxApp {
     /// Paste into the folder shown in the local pane.
     pub(super) fn paste_local(&mut self) {
         self.drop_old_clip();
-        let Some((items, cut)) = self.clip_items() else {
+        let Some(Clip::Remote { remote, items, cut, .. }) = &self.clipboard else {
             return self.say("Copy something on the server first to paste it here".into());
         };
-        let (items, cut) = (items.clone(), cut);
+        let (remote, items, cut) = (remote.clone(), items.clone(), *cut);
         let dir = self.local.dir.clone();
-        self.download(items, dir);
+        self.download_from(remote, items, dir);
         if cut {
             self.say("Downloading. The originals stay on the server.".into());
         }
@@ -278,7 +300,8 @@ impl CyberTuxApp {
 
     /// Arrow keys in the list of bookmarks.
     pub(super) fn move_in_bookmarks(&mut self, ctx: &egui::Context, acts: &mut Vec<Action>) {
-        let list = self.shown_bookmarks(false);
+        // Not those in closed folders.
+        let (places, list): (Vec<usize>, Vec<Bookmark>) = self.shown_bookmarks(false).into_iter().enumerate().filter(|(_, b)| !self.is_folded(&b.folder)).unzip();
         let at = list.iter().position(|b| Some(b.id) == self.selected_bookmark);
         let step = ctx.input(|i| {
             let typed = self.keys.typed(i, list.len(), at, |k| list[k].display_name());
@@ -286,7 +309,7 @@ impl CyberTuxApp {
         });
         if let Some(to) = step {
             self.selected_bookmark = Some(list[to].id);
-            self.reveal = Some(to);
+            self.reveal = Some(places[to]);
         }
         let Some(k) = at else { return };
         ctx.input(|i| {

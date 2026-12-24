@@ -17,7 +17,8 @@ impl CyberTuxApp {
         let mut apply = false;
         let mut calculate = false;
         let url = bm.map(|b| entry_url(&b, &info.entry.path)).unwrap_or_default();
-        egui::Window::new(format!("{} – Info", info.entry.name))
+        let title = if info.all.len() > 1 { plural(info.all.len(), "item") } else { info.entry.name.clone() };
+        egui::Window::new(format!("{title} – Info"))
             .id(window_id(Dlg::Info))
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
@@ -40,14 +41,13 @@ impl CyberTuxApp {
             });
         if apply {
             info.applying = true;
-            let (id, remote, path, mode) = (info.id, info.remote.clone(), info.entry.path.clone(), info.mode);
+            let (id, remote, all, inside, mode) = (info.id, info.remote.clone(), info.all.clone(), info.inside, info.mode);
             let send = self.send();
             self.run_op(remote, vec![], move |r| {
                 Box::pin(async move {
-                    let done = r.chmod(&path, mode).await;
+                    let done = set_modes(&r, &all, inside, mode).await;
                     send(Event::ModeSet { id, mode: done.is_ok().then_some(mode) });
-                    done.map_err(|e| e.context("Cannot change the permissions"))?;
-                    Ok(format!("Changed permissions to {mode:03o}"))
+                    done
                 })
             });
         }
@@ -92,6 +92,16 @@ impl CyberTuxApp {
                     PrefsTab::General => {
                         changed |= ui.checkbox(&mut s.confirm_delete, "Confirm before deleting files").changed();
                         ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Editor");
+                            let r = ui.add(TextEdit::singleline(&mut s.editor).hint_text("The one that belongs to the file").desired_width(210.0));
+                            changed |= r.changed();
+                            if ui.button("Choose…").clicked() {
+                                self.pending_actions.push(Action::PickEditor);
+                            }
+                        });
+                        ui.label(RichText::new("For Edit: a program, or a command such as “code --new-window”.").small().color(muted()));
+                        ui.add_space(4.0);
                         ui.label(RichText::new(format!("Settings folder: {}", store::config_dir().display())).small().color(muted()));
                     }
                     PrefsTab::Browser => {
@@ -100,6 +110,24 @@ impl CyberTuxApp {
                         if ui.checkbox(&mut two, "Show local files next to the server (two panes)").changed() {
                             self.pending_actions.push(Action::ToggleLocal);
                         }
+                        ui.horizontal(|ui| {
+                            ui.label("Theme");
+                            for t in store::Theme::ALL {
+                                if ui.radio(s.theme == t, t.label()).on_hover_text(t.note()).clicked() && s.theme != t {
+                                    self.pending_actions.push(Action::SetTheme(t));
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Text size");
+                            let mut p = (s.text_size * 100.0).round() as i32;
+                            // Only when it's let go: everything moves while it changes.
+                            let r = ui.add(egui::Slider::new(&mut p, 70..=200).step_by(10.0).suffix(" %").update_while_editing(false));
+                            if r.changed() {
+                                s.text_size = p as f32 / 100.0;
+                            }
+                            changed |= r.drag_stopped() || r.changed() && !r.dragged();
+                        });
                         ui.horizontal(|ui| {
                             ui.label("Appearance");
                             for a in [store::Appearance::System, store::Appearance::Light, store::Appearance::Dark] {
@@ -160,10 +188,29 @@ impl CyberTuxApp {
 
     /// Make changed settings work.
     pub(super) fn use_settings(&mut self) {
-        apply_style(&self.ctx, self.settings.appearance);
+        apply_style(&self.ctx, self.settings.appearance, self.settings.ocean());
+        if self.future.on != self.settings.ocean() {
+            self.future.on = self.settings.ocean();
+            future::look::install_fonts(&self.ctx, self.future.on);
+        }
+        self.ctx.set_zoom_factor(self.settings.text_size.clamp(*store::TEXT_SIZES.start(), *store::TEXT_SIZES.end()));
         limits::UPLOAD.set(self.settings.limit_up);
         limits::DOWNLOAD.set(self.settings.limit_down);
         self.queue.set_limit(&self.rt, self.settings.max_parallel_transfers);
+    }
+
+    pub(super) fn set_text_size(&mut self, size: f32) {
+        self.settings.text_size = ((size * 10.0).round() / 10.0).clamp(*store::TEXT_SIZES.start(), *store::TEXT_SIZES.end());
+        self.save_settings();
+        self.use_settings();
+    }
+
+    /// The size can also be changed with Ctrl and +, - or 0.
+    pub(super) fn note_text_size(&mut self, ctx: &egui::Context) {
+        let now = ctx.zoom_factor();
+        if (now - self.settings.text_size).abs() > 0.01 {
+            self.set_text_size(now);
+        }
     }
 
     pub(super) fn about_window(&mut self, ctx: &egui::Context) {
@@ -187,7 +234,7 @@ impl CyberTuxApp {
                     ui.label("A clean-room implementation of Cyberduck for Linux, Windows and macOS.");
                     ui.label(RichText::new("SFTP · FTP · FTPS · WebDAV · S3 · Azure · Google Cloud Storage · Backblaze B2").small().color(muted()));
                     ui.add_space(4.0);
-                    ui.label(RichText::new("© 2026 Triwarr · GNU GPL v3 or later").small().color(muted()));
+                    ui.label(RichText::new("© 2026 Triwar Design · GNU GPL v3 or later").small().color(muted()));
                     ui.label(RichText::new("Written from scratch; not affiliated with iterate GmbH, the makers of Cyberduck.").small().color(muted()));
                 });
             });
@@ -197,23 +244,86 @@ impl CyberTuxApp {
     }
 }
 
+/// Change the permissions of these items, and of what's inside.
+async fn set_modes(r: &SharedRemote, all: &[RemoteEntry], inside: Inside, mode: u32) -> anyhow::Result<String> {
+    // Among several items, a folder without "execute" couldn't be opened anymore.
+    let open = mode | (mode & 0o444) >> 2;
+    let several = all.len() > 1;
+    let mut todo: Vec<(String, u32)> = all.iter().filter(|e| !several || !e.is_link).map(|e| (e.path.clone(), if e.is_dir && (several || inside != Inside::No) { open } else { mode })).collect();
+    let mut failed = Vec::new();
+    if inside != Inside::No {
+        let never = AtomicBool::new(false);
+        for top in all.iter().filter(|e| e.is_dir) {
+            r.crawl(&top.path, &never, |dir, listing| {
+                let list = match listing {
+                    Ok(l) => l,
+                    Err(e) if is_connection_error(&e) => return Err(e),
+                    Err(e) => {
+                        failed.push(format!("• {dir}: {}", crate::net::plain(&e)));
+                        return Ok(vec![]);
+                    }
+                };
+                let wanted = |e: &&RemoteEntry| !e.is_link && (inside == Inside::All || (inside == Inside::Folders) == e.is_dir);
+                todo.extend(list.iter().filter(wanted).map(|e| (e.path.clone(), if e.is_dir { open } else { mode })));
+                Ok(subfolders(&list))
+            })
+            .await?;
+        }
+    }
+    // What's inside goes first: afterwards it may not be possible anymore.
+    todo.sort_by(|a, b| b.0.cmp(&a.0));
+    let (n, mut done) = (todo.len(), 0);
+    for (path, mode) in todo {
+        match r.chmod(&path, mode).await {
+            Ok(()) => done += 1,
+            Err(e) if n == 1 || is_connection_error(&e) => return Err(e.context("Cannot change the permissions")),
+            Err(e) => failed.push(format!("• {}: {}", file_name(&path), crate::net::plain(&e))),
+        }
+    }
+    if failed.is_empty() {
+        return Ok(if n == 1 { format!("Changed permissions to {mode:03o}") } else { format!("Changed permissions of {}", plural(n, "item")) });
+    }
+    let more = failed.len().saturating_sub(30);
+    failed.truncate(30);
+    if more > 0 {
+        failed.push(format!("… and {more} more"));
+    }
+    anyhow::bail!("Changed the permissions of {done} item(s), but not:\n{}", failed.join("\n"))
+}
+
 fn info_general(ui: &mut egui::Ui, info: &InfoDialog, url: &str, perms_ok: bool, calculate: &mut bool) {
     let e = &info.entry;
+    let several = info.all.len() > 1;
     egui::Grid::new("infogrid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         let name = |ui: &mut egui::Ui, s: &str| ui.label(RichText::new(s).color(muted()));
         name(ui, "Name");
-        ui.label(&e.name);
+        if several {
+            let names: Vec<&str> = info.all.iter().take(4).map(|e| e.name.as_str()).collect();
+            let more = info.all.len() - names.len();
+            ui.label(format!("{}{}", names.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }));
+        } else {
+            ui.label(&e.name);
+        }
         ui.end_row();
         name(ui, "Kind");
-        ui.label(match (e.is_dir, e.is_link) {
+        let dirs = info.all.iter().filter(|e| e.is_dir).count();
+        if several {
+            let files = info.all.len() - dirs;
+            ui.label([(files, "file"), (dirs, "folder")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| plural(*n, w)).collect::<Vec<_>>().join(", "));
+        } else {
+            ui.label(match (e.is_dir, e.is_link) {
             (true, false) => "Folder".to_string(),
             (true, true) => "Link to a folder".into(),
             (false, true) => "Link to a file".into(),
             (false, false) => kind_of(&e.name),
-        });
+            });
+        }
         ui.end_row();
         name(ui, "Size");
-        if e.is_dir {
+        if several && dirs == 0 {
+            let all: u64 = info.all.iter().filter_map(|e| e.size).sum();
+            ui.label(format!("{} ({all} bytes)", fmt_size(all)));
+        } else if dirs > 0 {
             ui.horizontal(|ui| match &info.calc {
                 Calc::No => {
                     ui.label("--");
@@ -245,6 +355,9 @@ fn info_general(ui: &mut egui::Ui, info: &InfoDialog, url: &str, perms_ok: bool,
         name(ui, "Where");
         ui.label(parent_path(&e.path));
         ui.end_row();
+        if several {
+            return;
+        }
         name(ui, "Modified");
         ui.label(e.modified.map(fmt_time).unwrap_or_else(|| "Unknown".into()));
         ui.end_row();
@@ -303,7 +416,30 @@ fn info_permissions(ui: &mut egui::Ui, info: &mut InfoDialog, apply: &mut bool) 
             None => ui.label(RichText::new("three or four digits from 0 to 7").small().color(error())),
         };
     });
+    if info.all.iter().any(|e| e.is_dir) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("What's inside");
+            let label = |i| match i {
+                Inside::No => "Leave it as it is",
+                Inside::All => "Change all of it",
+                Inside::Files => "Change the files",
+                Inside::Folders => "Change the folders",
+            };
+            egui::ComboBox::from_id_salt("inside").selected_text(label(info.inside)).show_ui(ui, |ui| {
+                for i in [Inside::No, Inside::All, Inside::Files, Inside::Folders] {
+                    ui.selectable_value(&mut info.inside, i, label(i));
+                }
+            });
+        });
+        if info.inside != Inside::No || info.all.len() > 1 {
+            ui.label(RichText::new("Folders also get “Execute” where they have “Read”, so they can still be opened.").small().color(muted()));
+        }
+    }
     match info.entry.permissions {
+        _ if info.all.len() > 1 => {
+            ui.label(RichText::new(format!("All {} get these permissions. Links are left alone.", info.all.len())).small().color(muted()));
+        }
         None => {
             ui.label(RichText::new("The server doesn't tell the current permissions.").small().color(muted()));
         }
@@ -341,7 +477,7 @@ fn prefs_transfers(ui: &mut egui::Ui, s: &mut Settings, pick_dir: &mut bool) -> 
         ui.end_row();
         ui.label("If file exists");
         egui::ComboBox::from_id_salt("ow").selected_text(s.overwrite.label()).show_ui(ui, |ui| {
-            for m in [OverwriteMode::Overwrite, OverwriteMode::Skip, OverwriteMode::Rename] {
+            for m in [OverwriteMode::Ask, OverwriteMode::Overwrite, OverwriteMode::Skip, OverwriteMode::Rename] {
                 changed |= ui.selectable_value(&mut s.overwrite, m, m.label()).changed();
             }
         });

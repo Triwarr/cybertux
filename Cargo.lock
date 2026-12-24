@@ -1034,12 +1034,14 @@ dependencies = [
 
 [[package]]
 name = "cybertux"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "arboard",
  "base64",
+ "block2 0.6.2",
  "chrono",
+ "dbus",
  "directories",
  "eframe",
  "egui",
@@ -1079,6 +1081,8 @@ dependencies = [
  "tokio-util",
  "trash",
  "uuid",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "winit",
  "winresource",
@@ -6153,6 +6157,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

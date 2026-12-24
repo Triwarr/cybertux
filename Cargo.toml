@@ -1,6 +1,6 @@
 [package]
 name = "cybertux"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "A native file transfer client for Linux and Windows: SFTP, FTP, WebDAV, S3 and more"
 license = "GPL-3.0-or-later"
@@ -12,7 +12,7 @@ eframe = { version = "0.38", default-features = false, features = ["clipboard", 
 egui = "0.38"
 egui_extras = "0.38"
 opendal = { version = "0.59.5", features = ["services-s3", "services-azblob", "services-gcs", "services-b2", "services-fs"] }
-tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "macros", "sync"] }
+tokio = { version = "1", features = ["process", "rt-multi-thread", "fs", "io-util", "macros", "sync"] }
 futures = "0.3"
 raw-window-handle = "0.6"
 russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
@@ -45,6 +45,7 @@ arboard = { version = "3.7", default-features = false }
 trash = "5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
 rustix = { version = "1", features = ["fs"] }
 x11-dl = "2.21"
 winit = { version = "0.30", default-features = false, features = ["x11"] }
@@ -62,9 +63,12 @@ keyring = { version = "3.6", features = ["apple-native"] }
 rfd = { version = "0.18", default-features = false }
 objc2 = "0.6"
 objc2-foundation = "0.3"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSPasteboard", "NSWorkspace", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 keyring = { version = "3.6", features = ["windows-native"] }
 rfd = { version = "0.18", default-features = false }

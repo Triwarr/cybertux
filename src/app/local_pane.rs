@@ -19,6 +19,8 @@ pub(super) struct LocalPane {
     /// The path as typed in the path field.
     text: String,
     all: Vec<LocalEntry>,
+    /// Only names with this are shown (the new layout).
+    pub filter: String,
     /// Sorted and filtered; None when it has to be rebuilt.
     shown: Option<Arc<Vec<LocalEntry>>>,
     shown_hidden: bool,
@@ -28,15 +30,15 @@ pub(super) struct LocalPane {
     cursor: Option<PathBuf>,
     /// Row to scroll to.
     reveal: Option<usize>,
-    sort: SortCol,
-    asc: bool,
+    pub sort: SortCol,
+    pub asc: bool,
     gen: u64,
     /// Folder being opened.
     going: Option<PathBuf>,
     /// It has to be read once more after that.
     again: bool,
     /// When the folder last changed, to notice changes made by other programs.
-    stamp: Option<SystemTime>,
+    stamp: Stamp,
     checked: Instant,
     /// Looking for changes at this moment. That can take long on a network drive.
     polling: bool,
@@ -64,6 +66,7 @@ impl LocalPane {
             text: dir.display().to_string(),
             dir,
             all: vec![],
+            filter: String::new(),
             shown: None,
             shown_hidden: false,
             selected: Arc::default(),
@@ -75,7 +78,7 @@ impl LocalPane {
             gen: 0,
             going: None,
             again: false,
-            stamp: None,
+            stamp: Stamp::default(),
             checked: Instant::now(),
             polling: false,
             select_after: None,
@@ -114,11 +117,32 @@ impl LocalPane {
         self.targets.iter().find(|(r, _)| r.contains(p)).map(|(_, d)| d.clone()).unwrap_or_else(|| self.dir.clone())
     }
 
-    fn entries(&mut self, hidden: bool) -> Arc<Vec<LocalEntry>> {
+    /// The list has to be made again.
+    pub fn changed(&mut self) {
+        self.shown = None;
+    }
+
+    pub fn sort_by(&mut self, c: SortCol) {
+        self.asc = if self.sort == c { !self.asc } else { true };
+        self.sort = c;
+        self.shown = None;
+    }
+
+    /// What's selected, which is then no longer selected.
+    pub fn take_selection(&mut self) -> Option<Vec<LocalEntry>> {
+        if self.selected.is_empty() {
+            return None;
+        }
+        let v: Vec<LocalEntry> = self.shown.as_ref()?.iter().filter(|e| self.selected.contains(&e.path)).cloned().collect();
+        self.selected = Arc::default();
+        (!v.is_empty()).then_some(v)
+    }
+
+    pub fn entries(&mut self, hidden: bool) -> Arc<Vec<LocalEntry>> {
         if let (Some(v), true) = (&self.shown, self.shown_hidden == hidden) {
             return v.clone();
         }
-        let mut v: Vec<LocalEntry> = self.all.iter().filter(|e| hidden || !e.hidden).cloned().collect();
+        let mut v: Vec<LocalEntry> = self.all.iter().filter(|e| hidden || !e.hidden).filter(|e| self.filter.trim().is_empty() || sync::name_matches(self.filter.trim(), &e.name)).cloned().collect();
         let (sort, asc) = (self.sort, self.asc);
         v.sort_by(|a, b| {
             b.is_dir.cmp(&a.is_dir).then_with(|| {
@@ -156,8 +180,29 @@ impl LocalPane {
     }
 }
 
-fn read_folder(dir: &Path) -> Result<(Vec<LocalEntry>, Option<SystemTime>), String> {
-    let stamp = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+/// Changes whenever a folder does, or a file in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Stamp(u64);
+
+fn look(dir: &Path) -> Stamp {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let hash = |x: &dyn Fn(&mut DefaultHasher)| {
+        let mut h = DefaultHasher::new();
+        x(&mut h);
+        h.finish()
+    };
+    let mut all = hash(&|h| std::fs::metadata(dir).and_then(|m| m.modified()).ok().hash(h));
+    // The date of the folder says nothing about changes in its files.
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let md = std::fs::metadata(e.path()).or_else(|_| e.metadata()).ok();
+        let one = hash(&|h| (e.file_name(), md.as_ref().map(|m| (m.is_dir(), if m.is_dir() { 0 } else { m.len() }, m.modified().ok()))).hash(h));
+        all = all.wrapping_add(one);
+    }
+    Stamp(all)
+}
+
+pub(super) fn read_folder(dir: &Path) -> Result<(Vec<LocalEntry>, Stamp), String> {
+    let stamp = look(dir);
     let list = std::fs::read_dir(dir).map_err(|e| format!("Cannot open {}: {e}", dir.display()))?;
     let mut out = Vec::new();
     for e in list.flatten() {
@@ -281,7 +326,7 @@ impl CyberTuxApp {
         }
     }
 
-    pub(super) fn local_listed(&mut self, gen: u64, dir: PathBuf, result: Result<(Vec<LocalEntry>, Option<SystemTime>), String>) {
+    pub(super) fn local_listed(&mut self, gen: u64, dir: PathBuf, result: Result<(Vec<LocalEntry>, Stamp), String>) {
         let l = &mut self.local;
         if gen != l.gen {
             return;
@@ -295,6 +340,7 @@ impl CyberTuxApp {
                 if moved {
                     l.selected = Arc::default();
                     (l.anchor, l.cursor) = (None, None);
+                    l.filter.clear();
                 }
                 if moved || l.all != all {
                     let paths: HashSet<&PathBuf> = all.iter().map(|e| &e.path).collect();
@@ -317,6 +363,7 @@ impl CyberTuxApp {
                     self.settings.local_dir = self.local.dir.clone();
                     self.save_settings();
                 }
+                self.future_listed_here();
             }
             Err(e) => {
                 l.select_after = None;
@@ -331,7 +378,7 @@ impl CyberTuxApp {
 
     /// Notice files added or removed by other programs.
     pub(super) fn local_poll(&mut self) {
-        if !self.settings.local_pane {
+        if !self.two_sides() {
             return;
         }
         let l = &mut self.local;
@@ -341,8 +388,7 @@ impl CyberTuxApp {
             let (dir, stamp, gen) = (l.dir.clone(), l.stamp, l.gen);
             let send = self.send_quietly();
             self.rt.spawn_blocking(move || {
-                let now = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
-                send(Event::LocalPolled { gen, changed: now != stamp });
+                send(Event::LocalPolled { gen, changed: look(&dir) != stamp });
             });
         }
         self.ctx.request_repaint_after(Duration::from_secs(2));
@@ -357,7 +403,7 @@ impl CyberTuxApp {
     }
 
     /// Look up what the menu with folders and drives has to show.
-    fn find_places(&mut self) {
+    pub(super) fn find_places(&mut self) {
         self.local.places = None;
         let send = self.send();
         std::thread::spawn(move || send(Event::LocalPlaces(places())));
@@ -692,7 +738,7 @@ impl CyberTuxApp {
         };
         if let Some(text) = text {
             let mut clicked = None;
-            Modal::new(Id::unique("local_name")).show(ctx, |ui| {
+            modal(Id::unique("local_name")).show(ctx, |ui| {
                 ui.set_width(340.0);
                 ui.heading(title);
                 ui.label(RichText::new("On this computer").small().color(muted()));
@@ -713,7 +759,7 @@ impl CyberTuxApp {
         let press = self.press(Dlg::LocalDelete);
         if let Some(v) = &self.local.delete {
             let mut clicked = None;
-            Modal::new(Id::unique("local_delete")).show(ctx, |ui| {
+            modal(Id::unique("local_delete")).show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.heading("Move to the trash");
                 let names: Vec<String> = v.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
@@ -744,7 +790,11 @@ impl CyberTuxApp {
         let send = self.send();
         self.rt.spawn_blocking(move || {
             let result = give_name(from.as_deref(), &to, &name);
-            let select = result.is_ok().then_some(to);
+            let select = result.is_ok().then(|| to.clone());
+            if let (Ok(_), Some(from)) = (&result, from) {
+                let before = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                send(Event::MovedHere(format!("{before} is now called {name}"), vec![(to, from)]));
+            }
             send(Event::LocalDone { result, select });
         });
     }
@@ -786,6 +836,12 @@ impl CyberTuxApp {
         }
         if ui.add(egui::Button::new("Paste").shortcut_text(keys("Ctrl+V"))).on_hover_text("Downloads what was copied on the server into this folder").clicked() {
             acts.push(Action::LocalPaste);
+        }
+        if ui.button("Open Terminal Here").clicked() {
+            acts.push(Action::LocalTerminal(match sel {
+                [one] if self.local.is_dir(one) => one.clone(),
+                _ => self.local.dir.clone(),
+            }));
         }
         if let [one] = sel {
             if ui.button("Copy Path").clicked() {

@@ -1,7 +1,7 @@
 # Build and install locally on Arch / CachyOS:
 #   makepkg -si
 pkgname=cybertux
-pkgver=0.7.0
+pkgver=0.8.0
 pkgrel=1
 pkgdesc="Native Linux file transfer client (SFTP, FTP/FTPS, WebDAV, S3, Azure, GCS, B2)"
 arch=('x86_64' 'aarch64')

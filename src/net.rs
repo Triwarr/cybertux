@@ -57,7 +57,7 @@ pub fn plain(e: &anyhow::Error) -> String {
         let text = match cloud {
             Some(o) if std::error::Error::source(o).is_some() => root_cause(o),
             Some(o) => cloud_answer(o),
-            None => c.to_string(),
+            None => once(&os_text(&c.to_string())),
         };
         // Many errors mention what's behind them in their own text.
         if !text.is_empty() && !out.iter().any(|o| o.contains(&text)) {
@@ -65,6 +65,18 @@ pub fn plain(e: &anyhow::Error) -> String {
         }
         if cloud.is_some() {
             break;
+        }
+    }
+    out.join(": ")
+}
+
+/// "Permission denied: Permission denied" is what an SFTP error says when the server's
+/// message is just the name of its code.
+fn once(s: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for part in s.split(": ") {
+        if !out.last().is_some_and(|l| l.eq_ignore_ascii_case(part)) {
+            out.push(part);
         }
     }
     out.join(": ")
@@ -80,9 +92,21 @@ pub fn root_cause(e: &(dyn std::error::Error + 'static)) -> String {
             None if matches!(e.downcast_ref(), Some(rustls::Error::InvalidMessage(_))) => {
                 return "the server doesn't answer with TLS. Is the port right, and is the connection meant to be encrypted?".into();
             }
-            None => return e.to_string(),
+            None => return cause(&e.to_string()),
         }
     }
+}
+
+/// The usual reasons for not getting through, in words that help.
+fn cause(s: &str) -> String {
+    let l = s.to_lowercase();
+    if l.contains("failed to lookup address") || l.contains("no such host") || l.contains("dns error") || l.contains("name or service not known") {
+        return "there's no server with this name. Check it for typing mistakes, and whether you're online.".into();
+    }
+    if l.starts_with("connection refused") {
+        return "nothing answers there. Check the server name and the port.".into();
+    }
+    os_text(s)
 }
 
 /// What a cloud service said, without the technical details of the request.
@@ -197,6 +221,50 @@ fn io_lost(e: &std::io::Error) -> bool {
     )
 }
 
+/// Connect to a server, trying all its addresses. What goes wrong is said in a way that tells
+/// what to check.
+pub async fn dial(host: &str, port: u16, what: &str) -> anyhow::Result<(tokio::net::TcpStream, std::net::IpAddr)> {
+    use tokio::time::timeout;
+    let limit = std::time::Duration::from_secs(20);
+    let addrs: Vec<std::net::SocketAddr> = match timeout(limit, tokio::net::lookup_host((host, port))).await {
+        Err(_) => return Err(lost(format!("Looking up “{host}” takes too long. Are you online?"))),
+        Ok(Err(e)) => {
+            crate::app::dbg_log(&format!("{host}: {e}"));
+            return Err(lost(no_such_server(host)));
+        }
+        Ok(Ok(a)) => a.collect(),
+    };
+    let mut last = lost(no_such_server(host));
+    for a in addrs {
+        last = match timeout(limit, tokio::net::TcpStream::connect(a)).await {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                return Ok((s, a.ip()));
+            }
+            Err(_) => lost(format!("{host} doesn't answer on port {port}. Check the server name and the port. A firewall can also be in the way.")),
+            Ok(Err(e)) => lost(match e.kind() {
+                ErrorKind::ConnectionRefused => format!("{host} is there, but nothing answers on port {port}. Check the port, and whether {what} is running on the server."),
+                ErrorKind::TimedOut => format!("{host} doesn't answer on port {port}. Check the server name and the port. A firewall can also be in the way."),
+                ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown => format!("{host} can't be reached from here. Are you online?"),
+                _ => format!("Can't connect to {host} on port {port}: {}", os_text(&e.to_string())),
+            }),
+        };
+    }
+    Err(last)
+}
+
+pub fn no_such_server(host: &str) -> String {
+    format!("There's no server called “{host}”. Check the name for typing mistakes, and whether you're online.")
+}
+
+/// Without "(os error 111)".
+fn os_text(s: &str) -> String {
+    match s.rfind(" (os error ") {
+        Some(i) if s.ends_with(')') => s[..i].to_string(),
+        _ => s.to_string(),
+    }
+}
+
 /// Everything but a clear answer means that the SFTP session is no longer usable.
 fn sftp_lost(e: &russh_sftp::client::error::Error) -> bool {
     use russh_sftp::client::error::Error::*;
@@ -226,7 +294,7 @@ mod tests {
         assert_eq!(plain(&e(Unexpected, r#"GcsError { code: 400, message: "Bad name", errors: [] }"#)), "reset.css: Bad name");
         let refused = std::io::Error::other(std::io::Error::other("Connection refused"));
         let e: anyhow::Error = Error::new(Unexpected, "send http request").set_source(refused).into();
-        assert_eq!(plain(&e.context("Could not connect")), "Could not connect: Connection refused");
+        assert_eq!(plain(&e.context("Could not connect")), "Could not connect: nothing answers there. Check the server name and the port.");
         assert_eq!(plain(&anyhow!("a").context("b: a")), "b: a");
         assert_eq!(plain(&anyhow!("a").context("b")), "b: a");
     }

@@ -1,5 +1,5 @@
 ; Inno Setup script for the CyberTux Windows installer.
-; Build: iscc /DAppVersion=0.7.0 /DSourceExe=path\to\cybertux.exe packaging\windows\cybertux.iss
+; Build: iscc /DAppVersion=0.8.0 /DSourceExe=path\to\cybertux.exe packaging\windows\cybertux.iss
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -13,7 +13,7 @@ AppId={{6F3C2A51-8E1B-4C77-9D2A-C7B5E0A4F1D3}
 AppName=CyberTux
 AppVersion={#AppVersion}
 AppVerName=CyberTux {#AppVersion}
-AppPublisher=Triwarr
+AppPublisher=Triwar Design
 AppPublisherURL=https://github.com/Triwarr/cybertux
 AppSupportURL=https://github.com/Triwarr/cybertux/issues
 AppUpdatesURL=https://github.com/Triwarr/cybertux/releases

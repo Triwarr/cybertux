@@ -83,6 +83,7 @@ impl CyberTuxApp {
         self.prefs_window(ctx);
         self.info_window(ctx);
         self.bookmark_window(ctx, acts);
+        self.import_window(ctx);
         self.sync_window(ctx);
 
         self.connect_dialog(ctx);
@@ -95,6 +96,7 @@ impl CyberTuxApp {
         self.delete_dialog(ctx);
         self.local_dialogs(ctx);
         self.vanished_dialog(ctx);
+        self.exists_dialog(ctx);
         self.quit_dialog(ctx);
         self.error_dialog(ctx, acts);
     }
@@ -107,7 +109,7 @@ impl CyberTuxApp {
         let Some(d) = &mut self.connect_dlg else { return };
         let mut form = Form { bm: &mut d.bm, port: &mut d.port, password: &mut d.password, anonymous: &mut d.anonymous, more: &mut d.more, looking: false };
         let mut clicked = None;
-        Modal::new(Id::unique("connect_dlg")).show(ctx, |ui| {
+        modal(Id::unique("connect_dlg")).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.heading("Open Connection");
             ui.add_space(6.0);
@@ -133,7 +135,7 @@ impl CyberTuxApp {
                 Ok(bm) => {
                     let secret = if *form.anonymous { None } else { Some(std::mem::take(form.password)) };
                     self.connect_dlg = None;
-                    self.start_connect(bm, secret);
+                    self.connect_to(bm, secret);
                 }
             },
             Some(false) => self.connect_dlg = None,
@@ -145,19 +147,24 @@ impl CyberTuxApp {
         let press = self.press(Dlg::Login);
         let Some(p) = &mut self.pw_prompt else { return };
         let mut clicked = None;
-        Modal::new(Id::unique("pw_prompt")).show(ctx, |ui| {
+        modal(Id::unique("pw_prompt")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.horizontal(|ui| {
                 ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(42.0)));
                 ui.vertical(|ui| {
-                    ui.heading(if p.passphrase { "Private Key Passphrase" } else { "Login" });
+                    ui.heading(match &p.extra {
+                        Some(crate::ssh::Extra::Jump(_)) => "Login on the Way",
+                        Some(crate::ssh::Extra::Sudo(_)) => "Work as Root",
+                        None if p.passphrase => "Private Key Passphrase",
+                        None => "Login",
+                    });
                     let col = if p.message.starts_with("Login failed") { error() } else { muted() };
                     ui.label(RichText::new(&p.message).color(col));
                 });
             });
             ui.add_space(8.0);
             egui::Grid::new("pwgrid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                if !p.passphrase && p.bm.protocol != Protocol::Gcs {
+                if !p.passphrase && p.extra.is_none() && p.bm.protocol != Protocol::Gcs {
                     ui.label(p.bm.protocol.user_label());
                     ui.add(TextEdit::singleline(&mut p.bm.username).desired_width(240.0));
                     ui.end_row();
@@ -170,7 +177,8 @@ impl CyberTuxApp {
                 }
                 ui.end_row();
             });
-            ui.checkbox(&mut p.bm.save_secret, if cfg!(target_os = "macos") { "Save in Keychain" } else { "Save in system keyring" });
+            let save = if p.extra.is_some() { &mut p.save_extra } else { &mut p.bm.save_secret };
+            ui.checkbox(save, if cfg!(target_os = "macos") { "Save in Keychain" } else { "Save in system keyring" });
             ui.add_space(6.0);
             ui.separator();
             clicked = buttons(ui, "Login", Some(accent_fill()), &["Cancel"]);
@@ -178,6 +186,13 @@ impl CyberTuxApp {
         match answer(clicked, press.enter, press.esc) {
             Some(true) => {
                 if let Some(p) = self.pw_prompt.take() {
+                    if let Some((what, login)) = p.extra.zip(p.login) {
+                        if p.save_extra {
+                            self.keep_secret(what.id(), p.secret.clone());
+                        }
+                        crate::ssh::give(&what, p.secret);
+                        return self.connect(p.bm, login, None);
+                    }
                     self.connect(p.bm, Login { secret: Some(p.secret), kept: false, asked: true }, None);
                 }
             }
@@ -197,7 +212,7 @@ impl CyberTuxApp {
             HostKeyIssue::Unknown { host, port, key, fingerprint } | HostKeyIssue::Changed { host, port, key, fingerprint, .. } => (host.clone(), *port, key.clone(), fingerprint.clone()),
         };
         let mut clicked = None;
-        Modal::new(Id::unique("host_prompt")).show(ctx, |ui| {
+        modal(Id::unique("host_prompt")).show(ctx, |ui| {
             ui.set_width(460.0);
             if changed {
                 ui.heading(RichText::new("Host key mismatch").color(error()));
@@ -241,7 +256,7 @@ impl CyberTuxApp {
             _ => None,
         };
         let mut clicked = None;
-        Modal::new(Id::unique("create")).show(ctx, |ui| {
+        modal(Id::unique("create")).show(ctx, |ui| {
             ui.set_width(340.0);
             ui.heading(match kind {
                 NameFor::File => "Create new file".to_string(),
@@ -274,7 +289,9 @@ impl CyberTuxApp {
                     Ok(format!("Created file {name}"))
                 })
             }),
-            NameFor::Folder => self.run_op(remote, vec![path.clone()], move |r| {
+            NameFor::Folder => {
+                self.undo_next = Some((format!("New folder {name}"), super::future::Undo::MadeFolder { remote: remote.clone(), path: path.clone() }));
+                self.run_op(remote, vec![path.clone()], move |r| {
                 Box::pin(async move {
                     if r.in_use(&path).await? {
                         anyhow::bail!("An item named “{name}” already exists.");
@@ -282,7 +299,8 @@ impl CyberTuxApp {
                     r.mkdir(&path).await.map_err(|e| e.context(format!("Can't create the folder “{name}”")))?;
                     Ok(format!("Created folder {name}"))
                 })
-            }),
+            })
+            }
         }
     }
 
@@ -290,7 +308,7 @@ impl CyberTuxApp {
         let press = self.press(Dlg::Goto);
         let Some(p) = &mut self.goto_dlg else { return };
         let mut clicked = None;
-        Modal::new(Id::unique("goto")).show(ctx, |ui| {
+        modal(Id::unique("goto")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading("Go to folder");
             name_field(ui, Id::unique("goto_name"), p, true);
@@ -308,7 +326,7 @@ impl CyberTuxApp {
         let press = self.press(Dlg::Rename);
         let Some(About { what: (e, name), .. }) = &mut self.rename_dlg else { return };
         let mut clicked = None;
-        Modal::new(Id::unique("rename")).show(ctx, |ui| {
+        modal(Id::unique("rename")).show(ctx, |ui| {
             ui.set_width(360.0);
             ui.heading(format!("Rename “{}”", e.name));
             name_field(ui, Id::unique("rename_name"), name, e.is_dir);
@@ -326,6 +344,7 @@ impl CyberTuxApp {
             return;
         }
         let to = join_path(&parent_path(&e.path), &name);
+        self.undo_next = Some((format!("{} is now called {name}", e.name), super::future::Undo::Renamed { remote: remote.clone(), pairs: vec![(to.clone(), e.path.clone())] }));
         self.run_op(remote, vec![to.clone()], move |r| {
             Box::pin(async move {
                 // This never replaces something else.
@@ -341,7 +360,7 @@ impl CyberTuxApp {
         let press = self.press(Dlg::Delete);
         let Some(About { what: v, .. }) = &self.delete_dlg else { return };
         let mut clicked = None;
-        Modal::new(Id::unique("delete")).show(ctx, |ui| {
+        modal(Id::unique("delete")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading("Delete");
             let what = count_label(&v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>());
@@ -363,7 +382,7 @@ impl CyberTuxApp {
         let press = self.press(Dlg::DeleteBookmark);
         let Some(b) = &self.bookmark_delete else { return };
         let mut clicked = None;
-        Modal::new(Id::unique("bookmark_delete")).show(ctx, |ui| {
+        modal(Id::unique("bookmark_delete")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading("Delete Bookmark");
             ui.label(format!("Do you want to delete the bookmark “{}” and its saved password? Nothing changes on the server.", b.display_name()));
@@ -392,7 +411,7 @@ impl CyberTuxApp {
         let Some((k, n)) = self.vanished() else { return };
         let w = &self.watches[k];
         let mut clicked = None;
-        Modal::new(Id::unique("vanished")).show(ctx, |ui| {
+        modal(Id::unique("vanished")).show(ctx, |ui| {
             ui.set_width(430.0);
             ui.heading("Files have disappeared");
             ui.label(format!("{} no longer in {} on this computer. Delete {} on the server as well ({})?", if n == 1 { "1 file is".into() } else { format!("{n} files are") }, w.local.display(), if n == 1 { "it" } else { "them" }, w.remote_dir));
@@ -429,7 +448,7 @@ impl CyberTuxApp {
             [] => String::new(),
         };
         let mut clicked = None;
-        Modal::new(Id::unique("quit_confirm")).show(ctx, |ui| {
+        modal(Id::unique("quit_confirm")).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.heading("Quit CyberTux?");
             if u.transfers > 0 {
@@ -473,7 +492,7 @@ impl CyberTuxApp {
             press = Press::default();
         }
         let mut close = press.enter || press.esc;
-        Modal::new(Id::unique("error")).show(ctx, |ui| {
+        modal(Id::unique("error")).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.heading(RichText::new("Error").color(error()));
             ui.add_space(4.0);
@@ -505,6 +524,7 @@ impl CyberTuxApp {
     fn bookmark_window(&mut self, ctx: &egui::Context, acts: &mut Vec<Action>) {
         let press = self.press(Dlg::Editor);
         let pick = self.pick_key();
+        let folders = if self.bm_editor.is_some() { self.bookmark_folders() } else { vec![] };
         let Some(ed) = &mut self.bm_editor else { return };
         let mut open = true;
         let mut clicked = None;
@@ -522,6 +542,21 @@ impl CyberTuxApp {
                     ui.label("Nickname");
                     let hint = form.bm.display_name();
                     ui.add(TextEdit::singleline(&mut form.bm.name).hint_text(hint).desired_width(300.0));
+                    ui.end_row();
+                    ui.label("Folder");
+                    ui.horizontal(|ui| {
+                        ui.add(TextEdit::singleline(&mut form.bm.folder).hint_text("None").desired_width(if folders.is_empty() { 300.0 } else { 266.0 }));
+                        if !folders.is_empty() {
+                            let b = icons::icon_button(ui, Icon::Caret, false, true, "Folders");
+                            egui::Popup::menu(&b).show(|ui| {
+                                for f in &folders {
+                                    if ui.button(f).clicked() {
+                                        form.bm.folder = f.clone();
+                                    }
+                                }
+                            });
+                        }
+                    });
                     ui.end_row();
                 });
                 if connection_form(ui, &mut form, "e") {
@@ -549,6 +584,7 @@ impl CyberTuxApp {
                 return;
             }
         };
+        let bm = Bookmark { folder: super::import_ui::clean_folder(&bm.folder), ..bm };
         let Some(ed) = self.bm_editor.take() else { return };
         // An empty field while the keyring is still being asked says nothing.
         if bm.save_secret && !ed.password.is_empty() {
@@ -718,7 +754,7 @@ fn connection_form(ui: &mut egui::Ui, f: &mut Form, sfx: &str) -> bool {
         if sftp {
             ui.label("Login with");
             egui::ComboBox::from_id_salt(("auth", sfx)).width(300.0).selected_text(f.bm.ssh_auth.label()).show_ui(ui, |ui| {
-                for a in [SshAuth::Password, SshAuth::PrivateKey, SshAuth::Agent] {
+                for a in [SshAuth::Auto, SshAuth::Password, SshAuth::PrivateKey, SshAuth::Agent] {
                     ui.selectable_value(&mut f.bm.ssh_auth, a, a.label());
                 }
             });
@@ -776,6 +812,16 @@ fn connection_form(ui: &mut egui::Ui, f: &mut Form, sfx: &str) -> bool {
             if f.bm.protocol == Protocol::Gcs {
                 ui.label("Project ID");
                 ui.add(TextEdit::singleline(&mut f.bm.project).hint_text("from the JSON key file").desired_width(300.0));
+                ui.end_row();
+            }
+            if f.bm.protocol == Protocol::Sftp {
+                ui.label("Connect through");
+                ui.add(TextEdit::singleline(&mut f.bm.jump).hint_text("user@jump.example.com (optional)").desired_width(300.0))
+                    .on_hover_text("A server to go through first (a jump host). Several: separate them with a comma.\nLeave this empty to do what ~/.ssh/config says, or write “none” to connect directly.");
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut f.bm.root, "Work as root (sudo)")
+                    .on_hover_text("Gives access to all files on the server. You can also break everything there, so only use this when you need it.\nYou need to be allowed to use sudo on the server.");
                 ui.end_row();
             }
             if is_ftp(f.bm.protocol) {

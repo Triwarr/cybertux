@@ -53,28 +53,43 @@ impl CyberTuxApp {
                     return;
                 }
                 self.file_search(ui, acts, width);
-                // Path dropdown listing the current folder and its parents.
-                ui.add_enabled_ui(browsing, |ui| {
-                    let w = ui.available_width() - 4.0;
-                    egui::ComboBox::from_id_salt("pathcombo")
-                        .width(w.max(60.0))
-                        .truncate()
-                        .selected_text(if cwd.is_empty() { "—".to_string() } else { cwd.clone() })
-                        .show_ui(ui, |ui| {
-                            let mut p = cwd.clone();
-                            loop {
-                                if ui.selectable_label(p == cwd, p.clone()).clicked() && p != cwd {
-                                    acts.push(Action::GoTo(p.clone()));
-                                }
-                                if p == "/" || p.is_empty() {
-                                    break;
-                                }
-                                p = parent_path(&p);
-                            }
-                        });
-                });
+                ui.add_enabled_ui(browsing, |ui| self.path_field(ui, acts, &cwd));
             });
         });
+    }
+
+    /// The folder that's open: type another one, or choose one it's in.
+    fn path_field(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>, cwd: &str) {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let list = icons::icon_button(ui, Icon::Caret, false, true, "Folders above this one");
+        egui::Popup::menu(&list).show(|ui| {
+            let mut p = cwd.to_string();
+            loop {
+                if ui.selectable_label(p == cwd, p.clone()).clicked() && p != cwd {
+                    acts.push(Action::GoTo(p.clone()));
+                    ui.close();
+                }
+                if p == "/" || p.is_empty() {
+                    break;
+                }
+                p = parent_path(&p);
+            }
+        });
+        let mut shown = self.typed_path.clone().unwrap_or_else(|| cwd.to_string());
+        let w = (ui.available_width() - 4.0).max(60.0);
+        let r = ui.add(TextEdit::singleline(&mut shown).id(Id::unique("path_field")).hint_text("—").desired_width(w)).on_hover_text("Type a folder and press Enter to go there");
+        if r.has_focus() {
+            self.typed_path = Some(shown);
+        } else if r.lost_focus() {
+            let enter = ui.input(|i| key(i, Key::Enter));
+            self.typed_path = None;
+            let to = shown.trim();
+            if enter && !to.is_empty() && to != cwd {
+                acts.push(Action::GoTo(if to.starts_with('/') { to.to_string() } else { format!("{}/{to}", cwd.trim_end_matches('/')) }));
+            }
+        } else {
+            self.typed_path = None;
+        }
     }
 
     fn bookmark_search(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>, width: f32) {
@@ -140,7 +155,9 @@ impl CyberTuxApp {
                 }
                 if !self.edits.is_empty() {
                     let names: Vec<String> = self.edits.iter().map(|w| file_name(&w.remote_path)).collect();
-                    ui.label(RichText::new(format!("Editing {}", plural(names.len(), "file"))).size(12.0).color(muted())).on_hover_text(names.join("\n"));
+                    let b = ui.add(egui::Label::new(RichText::new(format!("Editing {} ▾", plural(names.len(), "file"))).size(12.0).color(muted())).sense(Sense::click()));
+                    egui::Popup::menu(&b).show(|ui| self.edits_menu(ui));
+                    b.on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
                 for w in &self.watches {
                     let state = w.status.lock().unwrap().clone();
@@ -425,10 +442,9 @@ impl CyberTuxApp {
             sess.anchor = a.and_then(path);
             sess.cursor = clicked.and_then(path).or_else(|| sess.anchor.clone());
         }
-        if drag_start.is_some() {
-            self.drag_items = drag_start;
+        if let (Some(items), Some(s)) = (drag_start, &self.session) {
+            self.drag_items = Some(Dragged { items, remote: s.remote.clone(), from: s.bm.display_name() });
         }
-        self.internal_drag(ui, acts);
     }
 
     /// Why there's nothing to see.
@@ -453,25 +469,55 @@ impl CyberTuxApp {
 
     /// Dragging items inside the file list: highlight the folder under the pointer, show
     /// what will happen next to the pointer, and move the items when the button is released.
-    fn internal_drag(&mut self, ui: &egui::Ui, acts: &mut Vec<Action>) {
-        let Some(items) = self.drag_items.clone() else {
-            self.move_hover = None;
+    pub(super) fn internal_drag(&mut self, ctx: &egui::Context, acts: &mut Vec<Action>) {
+        let Some(drag) = self.drag_items.clone() else {
+            if self.local.drag.is_none() {
+                self.move_hover = None;
+            }
             return;
         };
-        let ctx = ui.ctx().clone();
+        let items = &drag.items;
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.drag_items = None;
             self.move_hover = None;
             self.local.hover = None;
             return;
         }
-        let Some(sess) = &self.session else {
-            self.drag_items = None;
+        let let_go = ctx.input(|i| i.pointer.primary_released() || !i.pointer.primary_down());
+        let Some(sess) = self.session.as_ref().filter(|_| self.view == View::Browser) else {
+            // On the way to another tab.
+            if let_go {
+                self.drag_items = None;
+            }
+            ctx.request_repaint();
             return;
         };
         let cwd = sess.cwd.clone();
         let cloud = sess.bm.protocol.is_cloud();
         let pos = ctx.pointer_latest_pos();
+        let what = count_label(&items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>());
+        let folder_name = |t: &str| if t == "/" { "/".to_string() } else { file_name(t) };
+        if !Arc::ptr_eq(&drag.remote, &sess.remote) {
+            // Another server, in another tab.
+            let folder = pos.filter(|p| self.remote_rect.contains(*p)).map(|p| self.drop_targets.iter().find(|(r, _)| r.contains(p)).map_or(cwd, |(_, d)| d.clone()));
+            let target = folder.filter(|d| !(cloud && d == "/"));
+            self.move_hover = target.clone();
+            let cut = ctx.input(|i| i.modifiers.shift);
+            let text = match &target {
+                Some(t) => format!("{} {what} from {} into “{}”", if cut { "Move" } else { "Copy" }, drag.from, folder_name(t)),
+                None => format!("Drag {what} onto a folder"),
+            };
+            drag_label(ctx, pos, text, target.is_some());
+            if let_go {
+                self.drag_items = None;
+                self.move_hover = None;
+                if let Some(t) = target {
+                    acts.push(Action::CopyFrom(drag, t, cut));
+                }
+            }
+            ctx.request_repaint();
+            return;
+        }
         // A folder can't be dropped into itself or into one of the dragged folders.
         let invalid = |p: &str| items.iter().any(|e| p == e.path || p.starts_with(&format!("{}/", e.path)));
         let mut target = pos
@@ -482,7 +528,7 @@ impl CyberTuxApp {
             self.move_hover = None;
             self.local.hover = Some(dir.clone());
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
-            drag_label(&ctx, pos, format!("Download {} into “{name}”", count_label(&items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>())), true);
+            drag_label(ctx, pos, format!("Download {} into “{name}”", count_label(&items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>())), true);
             if ctx.input(|i| i.pointer.primary_released() || !i.pointer.primary_down()) {
                 self.drag_items = None;
                 self.local.hover = None;
@@ -505,8 +551,6 @@ impl CyberTuxApp {
         }
         self.move_hover = target.clone();
 
-        let what = count_label(&items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>());
-        let folder_name = |t: &str| if t == "/" { "/".to_string() } else { file_name(t) };
         let copy = ctx.input(|i| i.modifiers.command);
         let verb = if copy { "Copy" } else { "Move" };
         let text = match &target {
@@ -514,7 +558,7 @@ impl CyberTuxApp {
             Some(t) => format!("{verb} {what} into “{}”", folder_name(t)),
             None => format!("Drag {what} onto a folder ({} to copy, Esc to cancel)", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }),
         };
-        drag_label(&ctx, pos, text, target.is_some());
+        drag_label(ctx, pos, text, target.is_some());
 
         if ctx.input(|i| i.pointer.primary_released() || !i.pointer.primary_down()) {
             self.drag_items = None;
@@ -552,8 +596,13 @@ impl CyberTuxApp {
     /// The bookmarks (or history) that fit what's in the search field.
     pub(super) fn shown_bookmarks(&self, history: bool) -> Vec<Bookmark> {
         let q = self.bookmark_filter.trim();
-        let fits = |b: &&Bookmark| q.is_empty() || [b.display_name(), b.url(), b.username.clone()].iter().any(|s| sync::name_matches(q, s));
-        (if history { &self.history } else { &self.bookmarks }).iter().filter(fits).cloned().collect()
+        let fits = |b: &&Bookmark| q.is_empty() || [b.display_name(), b.url(), b.username.clone(), b.folder.clone()].iter().any(|s| sync::name_matches(q, s));
+        let mut all: Vec<Bookmark> = (if history { &self.history } else { &self.bookmarks }).iter().filter(fits).cloned().collect();
+        if !history {
+            // Those without a folder first; otherwise in the order they were made.
+            all.sort_by(|a, b| (!a.folder.is_empty()).cmp(&!b.folder.is_empty()).then_with(|| natural_cmp(&a.folder, &b.folder)));
+        }
+        all
     }
 
     pub(super) fn bookmark_list(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>, history: bool) {
@@ -594,6 +643,10 @@ impl CyberTuxApp {
                         if ui.button("New Bookmark").clicked() {
                             acts.push(Action::NewBookmark);
                         }
+                        ui.add_space(2.0);
+                        if ui.button("Import From FileZilla, WinSCP or Cyberduck…").clicked() {
+                            acts.push(Action::Import);
+                        }
                     }
                 });
                 return;
@@ -601,7 +654,15 @@ impl CyberTuxApp {
             let mut touched = false;
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let reveal = self.reveal.take();
+                let mut folder = "";
                 for (k, bm) in list.iter().enumerate() {
+                    if !history && bm.folder != folder {
+                        folder = &bm.folder;
+                        self.folder_header(ui, folder, list.iter().filter(|b| b.folder == *folder).count());
+                    }
+                    if !history && self.is_folded(&bm.folder) {
+                        continue;
+                    }
                     let selected = !history && self.selected_bookmark == Some(bm.id);
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::hover());
                     // Its menu belongs to the bookmark, not to the place in the list.
@@ -631,11 +692,12 @@ impl CyberTuxApp {
                             if ui.button("Duplicate Bookmark").clicked() {
                                 acts.push(Action::DuplicateBookmark(bm.id));
                             }
+                            self.folder_menu(ui, bm.id);
                             if ui.button("Delete Bookmark").clicked() {
                                 acts.push(Action::DeleteBookmark(bm.id));
                             }
                         } else if ui.button("Add to Bookmarks").clicked() {
-                            let b = Bookmark { id: Uuid::new_v4(), save_secret: true, ..bm.clone() };
+                            let b = Bookmark { id: Uuid::new_v4(), ..bm.clone() };
                             let password = self.session_secrets.get(&bm.id).cloned().unwrap_or_default();
                             self.bm_editor = Some(BookmarkEditor::new(b, password, true));
                         }

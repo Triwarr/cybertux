@@ -128,6 +128,10 @@ impl CyberTuxApp {
     }
 
     fn transfer_list(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+        self.leftover_list(ui);
+        if self.queue.items.is_empty() && !self.leftovers.is_empty() {
+            return;
+        }
         if self.queue.items.is_empty() {
             ui.centered_and_justified(|ui| ui.label(RichText::new("No transfers").color(muted())));
             return;
@@ -227,7 +231,7 @@ impl CyberTuxApp {
         self.selected_transfers.remove(&id);
         let req = self.request(t.remote.clone(), t.job.clone());
         let done = if start_over { Default::default() } else { t.done() };
-        let req = Request { done, start_over, partials: t.partials(), overwrite: t.overwrite, keep_dates: t.keep_dates, ..req };
+        let req = Request { done, start_over, partials: t.partials(), overwrite: t.overwrite, answers: t.answers.clone(), keep_dates: t.keep_dates, ..req };
         // A file that was being opened still opens when the download completes.
         let new = self.queue.push(&self.rt, Request { on_done: t.take_on_done(), ..req });
         // Changes to a file that's being edited count as uploaded when this one is done.
@@ -264,8 +268,7 @@ fn transfer_row(ui: &egui::Ui, rect: egui::Rect, t: &Transfer, status: &Status, 
     let w = rect.width() - 52.0;
     p.text(egui::pos2(x, rect.min.y + 6.0), egui::Align2::LEFT_TOP, t.job.label(), egui::FontId::proportional(13.5), text());
     p.text(egui::pos2(x, rect.min.y + 23.0), egui::Align2::LEFT_TOP, t.job.detail(), egui::FontId::proportional(10.5), muted());
-    let done = t.progress.done.load(Ordering::Relaxed);
-    let total = t.progress.total.load(Ordering::Relaxed);
+    let (done, total) = t.bytes();
     let files_total = t.files_total.load(Ordering::Relaxed);
     let files_done = t.files_done.load(Ordering::Relaxed);
     let skipped = t.all_skipped();
@@ -309,7 +312,7 @@ fn transfer_row(ui: &egui::Ui, rect: egui::Rect, t: &Transfer, status: &Status, 
 fn local_folder(job: &Job) -> Option<PathBuf> {
     match job {
         Job::Sync(s) => Some(s.local.clone()),
-        Job::Copy(_) => None,
+        Job::Copy(_) | Job::Relay(_) => None,
         _ => local_target(job).and_then(|p| p.parent().map(|x| x.to_path_buf())),
     }
 }
@@ -324,7 +327,7 @@ fn downloaded(t: &Transfer) -> Option<PathBuf> {
 
 fn local_target(job: &Job) -> Option<PathBuf> {
     match job {
-        Job::Sync(_) | Job::Copy(_) => None,
+        Job::Sync(_) | Job::Copy(_) | Job::Relay(_) => None,
         Job::Download { remote, local_dir, exact, .. } => Some(exact.clone().unwrap_or_else(|| local_dir.join(local_name(&file_name(remote))))),
         Job::Upload { local, .. } => Some(local.clone()),
     }

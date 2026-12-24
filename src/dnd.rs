@@ -8,15 +8,20 @@
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+/// The number of the main window.
+#[cfg(target_os = "linux")]
+pub fn window(frame: &eframe::Frame) -> Option<std::ffi::c_ulong> {
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => Some(h.window as std::ffi::c_ulong),
+        RawWindowHandle::Xcb(h) => Some(h.window.get() as std::ffi::c_ulong),
+        _ => None,
+    }
+}
+
 /// Pointer position relative to the main window, in physical pixels.
 #[cfg(target_os = "linux")]
 pub fn pointer_pos(frame: &eframe::Frame) -> Option<(f32, f32)> {
-    let window = match frame.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Xlib(h) => h.window as std::ffi::c_ulong,
-        RawWindowHandle::Xcb(h) => h.window.get() as std::ffi::c_ulong,
-        _ => return None,
-    };
-    x11::pointer_in_window(window)
+    x11::pointer_in_window(window(frame)?)
 }
 
 #[cfg(windows)]

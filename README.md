@@ -19,7 +19,8 @@
 CyberTux is a **clean-room implementation of [Cyberduck](https://cyberduck.io)**, written from
 scratch in Rust. It has the same familiar layout as Cyberduck on Windows (bookmarks, Quick
 Connect, a file browser and a Transfers window), starts in a blink and uses little memory.
-It can also keep folders in sync, and show your own files next to the server's in two panes.
+It can also keep folders in sync, open several servers in tabs, and show your own files next to
+the server's in two panes.
 
 <table>
   <tr>
@@ -102,7 +103,10 @@ release is built automatically by GitHub from the source code in this repository
   cloud storage start that file over.) Lost connections are retried by themselves.
 - **Speed limit** for uploads and downloads, and how many transfers run at once.
 - Files keep their modification date wherever the server allows it.
-- If a file already exists: overwrite it, skip it or keep both.
+- If a file already exists, CyberTux **asks first** and shows the size and date of both: replace it,
+  skip it or keep both, for one file or for all.
+- **From server to server**: drag files to another tab, or copy here and paste there.
+- Transfers that weren't finished are still in the list after a restart.
 - **Never half a file**: uploads get a temporary name until they're complete, so the old version
   stays in place until the new one is there (unless the server doesn't allow renaming).
 
@@ -115,20 +119,31 @@ release is built automatically by GitHub from the source code in this repository
 
 **Working with files**
 - **Two panes** if you like: your computer on the left, the server on the right. Off by default.
-- **Drag & drop** from Explorer, Finder, Nemo, Dolphin or Nautilus, between the two panes, and between
-  folders on the server (hold Ctrl, or ⌘ on a Mac, to copy instead of move).
+- **Drag & drop** both ways: from Explorer, Finder, Nemo, Dolphin or Nautilus into CyberTux and out
+  again, between the two panes, and between folders on the server (hold Ctrl, or ⌘ on a Mac, to
+  copy instead of move).
 - **Cut, Copy and Paste**, also to and from your file manager, and **Duplicate**. Moving and
   copying never overwrite anything.
 - **Edit in place**: open a remote file in your own editor and it's uploaded every time you save.
+- **Open Terminal Here**, in a folder on your computer or on an SFTP server.
 - **Search** in all subfolders (`*` and `?` work too), and calculate the size of a folder.
 - **Share a file from cloud storage** with a link that works for an hour, a day or a week.
-- Rename, delete, new folder, new file, file permissions (SFTP/FTP), hidden files.
+- Rename, delete, new folder, new file, file permissions (SFTP/FTP) for one or
+  many files at once, hidden files.
+- **Work as root** over SFTP with “Work as root (sudo)” in the bookmark.
 
 **And also**
-- Several windows, for several servers at once.
-- Bookmarks and history, with passwords kept safe in the system keyring (KWallet / GNOME
+- **Tabs** and several windows, for several servers at once.
+- **Import** your sites from FileZilla, WinSCP and Cyberduck. Servers from your `~/.ssh/config`,
+  jump hosts included, work by their short name.
+- Bookmarks (in folders, if you like) and history, with passwords kept safe in the system keyring (KWallet / GNOME
   Keyring on Linux, Credential Manager on Windows, Keychain on macOS), never in plain text.
-- Light and dark mode, following your system or set by hand (View → Appearance).
+- Light and dark mode, following your system or set by hand (View → Appearance), and larger or
+  smaller text.
+- **Themes**: Classic, or **Ocean**, a completely different layout with your computer on one shore
+  and the server on the other (View → Appearance → Themes).
+
+<p align="center"><img src="docs/screenshots/ocean.png" width="800" alt="The Ocean theme: files travel from your computer to the server"></p>
 
 ## Coming from Cyberduck?
 
@@ -169,6 +184,9 @@ New Folder at the top level creates a bucket.
 | Key | Action |
 |---|---|
 | Ctrl+N / Ctrl+O | New window / open connection |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+W | Close the tab |
+| Ctrl++ / Ctrl+− / Ctrl+0 | Larger / smaller / normal text |
 | Ctrl+B / Ctrl+T | Bookmarks / transfers |
 | Ctrl+Shift+B / Ctrl+E | New bookmark / edit bookmark |
 | Enter | Open folder / file |
@@ -281,8 +299,8 @@ cybertux --edgetest "sftp://user@host" 'password' /path/on/server/edge
 
 ## Known limitations
 
-- Dragging files *out of* CyberTux onto the desktop isn't supported yet. Use Download, or the
-  two-pane view.
+- Dragging files *out of* CyberTux: if you change your mind, press Esc. To move something inside
+  CyberTux, keep the pointer in the window.
 - On a Mac, CyberTux's menus are in its window, as on Linux and Windows. The bar at the top of the
   screen only has the usual few: About, Preferences, Hide, Quit and Window.
 - Not yet supported: Cryptomator vaults, and Dropbox / Google Drive / OneDrive.
@@ -295,10 +313,11 @@ cybertux --edgetest "sftp://user@host" 'password' /path/on/server/edge
 ## License
 
 CyberTux is free software, released under the [GNU General Public License v3.0 or later](LICENSE).
-© 2026 Triwarr.
+© 2026 Triwar Design.
 
 CyberTux is written from scratch and contains no Cyberduck code. It is not affiliated with or
-endorsed by iterate GmbH, the makers of Cyberduck.
+endorsed by iterate GmbH, the makers of Cyberduck. The Ocean theme uses the font Fira Sans
+([SIL Open Font License](assets/fonts/OFL.txt)).
 
 ---
 
