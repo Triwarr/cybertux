@@ -355,7 +355,14 @@ pub fn read_settings() -> Option<Settings> {
 }
 
 pub fn save_settings(s: &Settings) -> Result<()> {
-    write_atomic(settings_path(), &serde_json::to_string_pretty(s)?)
+    write_atomic(settings_path(), &settings_text(s, read_json(settings_path()), cfg!(feature = "datacenter"))?)
+}
+
+/// `there`: what's in the file now. A build without the datacenter can't show it, but the wish
+/// stays in the file for one that can.
+fn settings_text(s: &Settings, there: Option<Settings>, datacenter: bool) -> Result<String> {
+    let hall = if datacenter { s.hall } else { there.is_some_and(|t| t.hall) };
+    Ok(serde_json::to_string_pretty(&Settings { hall, ..s.clone() })?)
 }
 
 /// `ours`, with everything we didn't change (compared with `before`) from `theirs`.
@@ -456,6 +463,23 @@ pub fn read_history() -> Option<Vec<Bookmark>> {
 
 pub fn save_history(list: &[Bookmark]) -> Result<()> {
     write_atomic(history_path(), &serde_json::to_string_pretty(list)?)
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn the_datacenter_is_remembered() {
+        let there = Settings { hall: true, ..Default::default() };
+        let hall = |s: &Settings, there: Option<Settings>, full: bool| serde_json::from_str::<Settings>(&settings_text(s, there, full).unwrap()).unwrap().hall;
+        // Without the datacenter `hall` is always off, and that isn't what the user chose.
+        assert!(hall(&Settings::default(), Some(there.clone()), false));
+        assert!(!hall(&Settings::default(), None, false));
+        // With it, it is.
+        assert!(!hall(&Settings::default(), Some(there.clone()), true));
+        assert!(hall(&there, None, true));
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

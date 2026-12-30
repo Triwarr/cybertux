@@ -1,9 +1,9 @@
 //! A certificate that no authority vouches for: the user looks at it once, and from then on
 //! it has to stay the same.
 
-use super::dialogs::{answer, buttons, careful_buttons};
+use super::dialogs::{answer, buttons, careful_buttons, new_question, sure_id};
 use super::*;
-use crate::cert::CertIssue;
+use crate::cert::{CertIssue, Trouble};
 
 /// What the user has to decide: about which certificate, to connect with what.
 pub(super) type CertPrompt = (CertIssue, Bookmark, Login);
@@ -18,15 +18,21 @@ impl CyberTuxApp {
     pub(super) fn cert_dialog(&mut self, ctx: &egui::Context) {
         let press = self.press(Dlg::Cert);
         let Some((issue, bm, _)) = &self.cert_prompt else { return };
-        let sure = Id::unique(("cert_sure", bm.id));
+        let sure = sure_id();
+        new_question(ctx, &format!("{} {} {:?}", issue.host, issue.fingerprint, issue.trouble));
         let careful = issue.before.is_some();
         let mut clicked = None;
         modal(Id::unique("cert_prompt")).show(ctx, |ui| {
             ui.set_width(480.0);
             match &issue.before {
                 Some(_) if issue.only_date() => {
-                    ui.heading(RichText::new("The certificate is out of date").color(error()));
-                    ui.label(format!("You trusted this certificate of {}, but {}. The server's administrator should make a new one: the longer a certificate is used, the greater the chance that someone else has its key.", issue.host, issue.why));
+                    if issue.trouble == Some(Trouble::Expired) {
+                        ui.heading(RichText::new("The certificate has expired").color(error()));
+                        ui.label(format!("You trusted this certificate of {}, but {}. The server's administrator should make a new one: the longer a certificate is used, the greater the chance that someone else has its key.", issue.host, issue.why));
+                    } else {
+                        ui.heading(RichText::new("The dates of the certificate aren't right").color(error()));
+                        ui.label(format!("You trusted this certificate of {}, but {}", issue.host, issue.why));
+                    }
                     ui.add_space(6.0);
                     ui.label(RichText::new("SHA-256 fingerprint, the same as before").small().color(muted()));
                 }
@@ -57,7 +63,7 @@ impl CyberTuxApp {
             ui.label(RichText::new(format!("CyberTux remembers it for {what}, and warns you when it changes.")).small().color(muted()));
             ui.add_space(8.0);
             clicked = if issue.only_date() {
-                careful_buttons(ui, sure, "I know that it's out of date, and want to keep using it", "Trust it anyway and connect")
+                careful_buttons(ui, sure, "I know that, and want to keep using it", "Trust it anyway and connect")
             } else if careful {
                 careful_buttons(ui, sure, "I've checked that this is the server's new certificate", "Trust the new one and connect")
             } else {
@@ -79,7 +85,11 @@ impl CyberTuxApp {
                     } else {
                         bm.pin_cert(&issue.pin());
                     }
-                    self.remember_cert(&bm);
+                    if let Err(e) = self.remember_cert(&bm) {
+                        self.error = Some((format!("What you trust can't be saved, so CyberTux didn't connect: {e:#}"), false));
+                        self.status = "Not connected".into();
+                        return;
+                    }
                     self.connect(bm, login, None);
                 }
             }
@@ -92,10 +102,13 @@ impl CyberTuxApp {
     }
 
     /// Keep the certificate with the bookmark, and with the server in the history.
-    fn remember_cert(&mut self, bm: &Bookmark) {
-        if let Some(b) = self.bookmarks.iter_mut().find(|b| b.id == bm.id) {
-            b.cert = bm.cert.clone();
-            self.save_bookmarks();
+    fn remember_cert(&mut self, bm: &Bookmark) -> anyhow::Result<()> {
+        if let Some(i) = self.bookmarks.iter().position(|b| b.id == bm.id) {
+            let old = std::mem::replace(&mut self.bookmarks[i].cert, bm.cert.clone());
+            if let Err(e) = store::save_bookmarks(&self.bookmarks) {
+                self.bookmarks[i].cert = old;
+                return Err(e);
+            }
         }
         let mut changed = false;
         for h in self.history.iter_mut().filter(|h| h.host.eq_ignore_ascii_case(&bm.host) && h.port == bm.port && h.protocol == bm.protocol && h.username == bm.username) {
@@ -107,6 +120,7 @@ impl CyberTuxApp {
                 self.status = format!("The history wasn't saved: {e}");
             }
         }
+        Ok(())
     }
 
     /// Typed again instead of chosen from the list: the certificate is still known.
@@ -120,10 +134,10 @@ impl CyberTuxApp {
 
     /// In the bookmark window: the certificate that's trusted.
     pub(super) fn cert_row(ui: &mut egui::Ui, bm: &mut Bookmark) {
-        let Some(crate::cert::Pin { fingerprint: print, any_date }) = bm.pinned_cert() else { return };
+        let Some(crate::cert::Pin { fingerprint: print, despite }) = bm.pinned_cert() else { return };
         ui.label("Certificate");
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{}…", print.chars().take(23).collect::<String>())).monospace().size(12.0)).on_hover_text(format!("You trust this certificate{} (SHA-256):\n{}", if any_date { ", though it's out of date" } else { "" }, lines(&print)));
+            ui.label(RichText::new(format!("{}…", print.chars().take(23).collect::<String>())).monospace().size(12.0)).on_hover_text(format!("You trust this certificate{} (SHA-256):\n{}", if despite.is_some() { ", though its dates aren't right" } else { "" }, lines(&print)));
             if ui.small_button("Forget").on_hover_text("CyberTux asks again the next time it connects").clicked() {
                 bm.cert.clear();
             }

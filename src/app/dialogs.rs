@@ -26,6 +26,22 @@ pub(super) fn buttons(ui: &mut egui::Ui, main: &str, fill: Option<Color32>, othe
     clicked
 }
 
+/// Where the tick of `careful_buttons` is.
+pub(super) fn sure_id() -> Id {
+    Id::unique("sure")
+}
+
+/// The tick is only about the question it was put under: `about` tells which one that is.
+pub(super) fn new_question(ctx: &egui::Context, about: &str) {
+    let last = Id::unique("sure_about");
+    ctx.data_mut(|d| {
+        if d.get_temp::<String>(last).as_deref() != Some(about) {
+            d.insert_temp(last, about.to_string());
+            d.remove::<bool>(sure_id());
+        }
+    });
+}
+
 /// The bottom of a question where "yes" can be a mistake that costs a lot: Cancel is the button
 /// that stands out and that Enter presses, and the other one only works after ticking `sure`.
 pub(super) fn careful_buttons(ui: &mut egui::Ui, id: Id, sure: &str, main: &str) -> Option<usize> {
@@ -243,10 +259,12 @@ impl CyberTuxApp {
             HostKeyIssue::Changed { before, .. } => Some(before.clone()),
             HostKeyIssue::Unknown { .. } => None,
         };
-        let sure = Id::unique(("host_sure", self.host_prompt.as_ref().map(|p| p.1.id)));
+        let sure = sure_id();
         let (host, port, key, fp) = match issue {
             HostKeyIssue::Unknown { host, port, key, fingerprint } | HostKeyIssue::Changed { host, port, key, fingerprint, .. } => (host.clone(), *port, key.clone(), fingerprint.clone()),
         };
+        // What was ticked for another server or fingerprint doesn't count.
+        new_question(ctx, &format!("{host}:{port} {fp}"));
         let mut clicked = None;
         modal(Id::unique("host_prompt")).show(ctx, |ui| {
             ui.set_width(460.0);
@@ -285,8 +303,12 @@ impl CyberTuxApp {
         match answer(clicked, false, no) {
             Some(true) => {
                 if let Some((_, bm, login)) = self.host_prompt.take() {
+                    // Without it in the file, the next time would be the same question, or worse:
+                    // the old key would still be trusted.
                     if let Err(e) = crate::known_hosts::trust(&host, port, &key) {
-                        self.status = format!("Could not save host key: {e}");
+                        self.error = Some((format!("The key of {host} can't be saved, so CyberTux didn't connect: {e:#}"), false));
+                        self.status = "Not connected".into();
+                        return;
                     }
                     self.connect(bm, login, Some(key));
                 }
@@ -941,5 +963,28 @@ mod tests {
         assert!(port(Protocol::Ftp, "0").is_err());
         assert!(port(Protocol::Ftp, "99999").is_err());
         assert!(port(Protocol::Ftp, "ssh").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sure_tests {
+    use super::*;
+
+    #[test]
+    fn a_tick_is_for_one_question() {
+        let ctx = egui::Context::default();
+        let ticked = || ctx.data(|d| d.get_temp::<bool>(sure_id())).unwrap_or(false);
+        let tick = || ctx.data_mut(|d| d.insert_temp(sure_id(), true));
+        new_question(&ctx, "nas:22 A");
+        tick();
+        // The next frame of the same question.
+        new_question(&ctx, "nas:22 A");
+        assert!(ticked());
+        // The same server with yet another key, or another server.
+        new_question(&ctx, "nas:22 B");
+        assert!(!ticked());
+        tick();
+        new_question(&ctx, "web:22 B");
+        assert!(!ticked());
     }
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.3 (30 December 2026)
+
+- **When a host key or certificate can't be saved, CyberTux doesn't connect** and shows why. Before, it connected
+  anyway and the old key could stay trusted.
+- The box you tick to confirm a changed key or certificate is empty again for every new warning.
+- If you accepted a certificate because the clock of your computer was wrong, you still hear about it when that
+  certificate expires. If you accepted a certificate with wrong dates in 0.10.2, you're asked once more.
+- A build without the 3D datacenter no longer switches it off for the full version.
+
 ## 0.10.2 (30 December 2026)
 
 Safer when something about a server is wrong:

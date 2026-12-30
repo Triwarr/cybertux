@@ -85,10 +85,12 @@ impl CyberTuxApp {
                 let first = auto && login.secret.is_none();
                 match why {
                     Refusal::HostKey(issue) => {
+                        self.ctx.data_mut(|d| d.remove::<bool>(dialogs::sure_id()));
                         self.status = "Verify the server's host key".into();
                         self.host_prompt = Some((issue, bm, login));
                     }
                     Refusal::Certificate(issue) => {
+                        self.ctx.data_mut(|d| d.remove::<bool>(dialogs::sure_id()));
                         self.status = "Check the server's certificate".into();
                         self.cert_prompt = Some((issue, bm, login));
                     }

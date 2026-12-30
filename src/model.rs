@@ -148,7 +148,7 @@ pub struct Bookmark {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bucket_id: String,
     /// FTPS and WebDAV: the certificate the user trusts, though no authority vouches for it:
-    /// "host:port SHA-256", and "any-date" behind it when he also accepted that it's out of date.
+    /// "host:port SHA-256", and behind it what he also accepted about its dates, see `Trouble`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert: String,
     /// Store the password / key passphrase in the system keyring.
@@ -218,11 +218,14 @@ impl Bookmark {
         let mut parts = self.cert.split(' ');
         // Another server has its own.
         let print = parts.next().filter(|p| *p == self.place()).and_then(|_| parts.next())?;
-        Some(crate::cert::Pin { fingerprint: print.to_string(), any_date: parts.next() == Some("any-date") })
+        Some(crate::cert::Pin { fingerprint: print.to_string(), despite: parts.next().and_then(crate::cert::Trouble::from_word) })
     }
 
     pub fn pin_cert(&mut self, pin: &crate::cert::Pin) {
-        self.cert = format!("{} {}{}", self.place(), pin.fingerprint, if pin.any_date { " any-date" } else { "" });
+        self.cert = format!("{} {}", self.place(), pin.fingerprint);
+        if let Some(t) = pin.despite {
+            self.cert += &format!(" {}", t.word());
+        }
     }
 
     pub fn display_name(&self) -> String {

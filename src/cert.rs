@@ -7,12 +7,39 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::sync::Arc;
 
+/// What can be wrong with the dates of a certificate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Trouble {
+    Expired,
+    /// It isn't valid yet. Often that's the clock of this computer.
+    Early,
+    Unreadable,
+}
+
+impl Trouble {
+    const ALL: [Trouble; 3] = [Trouble::Expired, Trouble::Early, Trouble::Unreadable];
+
+    /// As it's kept with the bookmark.
+    pub fn word(self) -> &'static str {
+        match self {
+            Trouble::Expired => "expired",
+            Trouble::Early => "early",
+            Trouble::Unreadable => "no-dates",
+        }
+    }
+
+    pub fn from_word(w: &str) -> Option<Trouble> {
+        Trouble::ALL.into_iter().find(|t| t.word() == w)
+    }
+}
+
 /// The certificate the user trusts for a server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pin {
     pub fingerprint: String,
-    /// He also accepted that it has expired, or isn't valid yet.
-    pub any_date: bool,
+    /// He also accepted this about its dates, and nothing else: who agreed because the clock was
+    /// wrong, still hears about it when the certificate expires.
+    pub despite: Option<Trouble>,
 }
 
 /// A certificate the user has to look at.
@@ -25,19 +52,19 @@ pub struct CertIssue {
     pub before: Option<String>,
     /// Why it isn't trusted by itself. Empty: a well-known authority vouches for it.
     pub why: String,
-    /// It has expired, or isn't valid yet.
-    pub out_of_date: bool,
+    /// What's wrong with its dates.
+    pub trouble: Option<Trouble>,
 }
 
 impl CertIssue {
     /// It's the one that was trusted, but its time is over.
     pub fn only_date(&self) -> bool {
-        self.out_of_date && self.before.as_ref() == Some(&self.fingerprint)
+        self.trouble.is_some() && self.before.as_ref() == Some(&self.fingerprint)
     }
 
     /// What to remember when the user trusts it.
     pub fn pin(&self) -> Pin {
-        Pin { fingerprint: self.fingerprint.clone(), any_date: self.out_of_date }
+        Pin { fingerprint: self.fingerprint.clone(), despite: self.trouble }
     }
 }
 
@@ -109,12 +136,12 @@ fn dates(cert: &[u8]) -> Option<(i64, i64)> {
 }
 
 /// What's wrong with the dates of a certificate, if anything.
-fn date_trouble(cert: &[u8], now: i64) -> Option<String> {
+fn date_trouble(cert: &[u8], now: i64) -> Option<(Trouble, String)> {
     let day = |t: i64| chrono::DateTime::from_timestamp(t, 0).map_or("an unknown day".into(), |d| d.format("%-d %B %Y").to_string());
     match dates(cert) {
-        None => Some("it can't be read until when it's valid".into()),
-        Some((_, until)) if now > until => Some(format!("it expired on {}", day(until))),
-        Some((from, _)) if now < from => Some(format!("it isn't valid until {}; is the clock of this computer right?", day(from))),
+        None => Some((Trouble::Unreadable, "it can't be read until when it's valid".into())),
+        Some((_, until)) if now > until => Some((Trouble::Expired, format!("it expired on {}", day(until)))),
+        Some((from, _)) if now < from => Some((Trouble::Early, format!("it isn't valid until {}; is the clock of this computer right?", day(from)))),
         Some(_) => None,
     }
 }
@@ -162,17 +189,17 @@ impl ServerCertVerifier for Pinned {
         let before = self.pin.as_ref().map(|p| p.fingerprint.clone());
         if let Some(pin) = self.pin.as_ref().filter(|p| p.fingerprint == fingerprint) {
             // The user knows this one. But a certificate is for a limited time, and so is his trust in it.
-            return match late.filter(|_| !pin.any_date) {
+            return match late.filter(|(t, _)| pin.despite != Some(*t)) {
                 None => Ok(ServerCertVerified::assertion()),
-                Some(why) => Err(asked(CertIssue { host: self.host.clone(), fingerprint, before, why, out_of_date: true })),
+                Some((t, why)) => Err(asked(CertIssue { host: self.host.clone(), fingerprint, before, why, trouble: Some(t) })),
             };
         }
-        let out_of_date = late.is_some();
+        let trouble = late.as_ref().map(|l| l.0);
         let why = match self.usual.verify_server_cert(cert, more, name, ocsp, now) {
             Ok(v) if self.pin.is_none() => return Ok(v),
             Ok(_) => String::new(),
             // The usual check only tells the first thing that's wrong. Would it have been good in its time?
-            Err(e) => match (late, dates(cert)) {
+            Err(e) => match (late.map(|l| l.1), dates(cert)) {
                 (Some(late), Some((from, until))) => {
                     let then = UnixTime::since_unix_epoch(std::time::Duration::from_secs((from + (until - from) / 2).max(0) as u64));
                     match self.usual.verify_server_cert(cert, more, name, ocsp, then) {
@@ -184,7 +211,7 @@ impl ServerCertVerifier for Pinned {
                 (None, _) => reason(&e),
             },
         };
-        let issue = CertIssue { host: self.host.clone(), fingerprint, before, why, out_of_date };
+        let issue = CertIssue { host: self.host.clone(), fingerprint, before, why, trouble };
         Err(asked(issue))
     }
 
@@ -245,8 +272,8 @@ mod tests {
         let (from, until) = dates(&raw(V1)).unwrap();
         assert_eq!(until - from, 3000 * 86400);
         assert_eq!(date_trouble(&raw(GOOD), NOW), None);
-        assert_eq!(date_trouble(&raw(OLD), NOW).unwrap(), "it expired on 3 March 2021");
-        assert!(date_trouble(&raw(EARLY), NOW).unwrap().starts_with("it isn't valid until 1 January 2090"));
+        assert_eq!(date_trouble(&raw(OLD), NOW).unwrap(), (Trouble::Expired, "it expired on 3 March 2021".to_string()));
+        assert!(date_trouble(&raw(EARLY), NOW).unwrap().1.starts_with("it isn't valid until 1 January 2090"));
         // Not a certificate, or half of one: never good, and no panic.
         let whole = raw(GOOD);
         assert!(date_trouble(b"hello", NOW).is_some());
@@ -278,19 +305,24 @@ mod tests {
     fn a_trusted_one_has_to_be_in_date_too() {
         // The first time: always a question, that also tells about the date.
         let i = ask(GOOD, None).unwrap_err();
-        assert!(i.before.is_none() && !i.out_of_date && !i.why.is_empty());
+        assert!(i.before.is_none() && i.trouble.is_none() && !i.why.is_empty());
         assert_eq!(ask(GOOD, Some(i.pin())), Ok(()));
         let i = ask(OLD, None).unwrap_err();
-        assert!(i.out_of_date && i.why.ends_with(", and it expired on 3 March 2021"), "{}", i.why);
+        assert!(i.trouble == Some(Trouble::Expired) && i.why.ends_with(", and it expired on 3 March 2021"), "{}", i.why);
         // Accepted with its date: fine from then on. Trusted when it was still valid: asked again.
         assert_eq!(ask(OLD, Some(i.pin())), Ok(()));
         for c in [OLD, EARLY] {
-            let pin = Pin { fingerprint: fingerprint(&raw(c)), any_date: false };
+            let pin = Pin { fingerprint: fingerprint(&raw(c)), despite: None };
             let i = ask(c, Some(pin)).unwrap_err();
             assert!(i.only_date() && i.to_string().contains("no longer good"), "{i}");
         }
-        // "Any date" is only about that one certificate.
-        let i = ask(GOOD, Some(Pin { fingerprint: fingerprint(&raw(OLD)), any_date: true })).unwrap_err();
+        // Accepted because the clock was wrong: that's all it's about.
+        let early = |c| Some(Pin { fingerprint: fingerprint(&raw(c)), despite: Some(Trouble::Early) });
+        assert_eq!(ask(EARLY, early(EARLY)), Ok(()));
+        assert_eq!(ask(GOOD, early(GOOD)), Ok(()));
+        assert_eq!(ask(OLD, early(OLD)).unwrap_err().trouble, Some(Trouble::Expired));
+        // Accepting the date is only about that one certificate.
+        let i = ask(GOOD, Some(Pin { fingerprint: fingerprint(&raw(OLD)), despite: Some(Trouble::Expired) })).unwrap_err();
         assert!(!i.only_date() && i.before.is_some() && i.to_string().contains("CHANGED"));
     }
 
@@ -299,12 +331,15 @@ mod tests {
         let mut b = crate::model::Bookmark { host: "NAS.lan".into(), port: 21, ..Default::default() };
         // As 0.10 wrote it.
         b.cert = "nas.lan:21 AB:CD".into();
-        assert_eq!(b.pinned_cert(), Some(Pin { fingerprint: "AB:CD".into(), any_date: false }));
-        for any_date in [true, false] {
-            let p = Pin { fingerprint: "12:34".into(), any_date };
+        assert_eq!(b.pinned_cert(), Some(Pin { fingerprint: "AB:CD".into(), despite: None }));
+        for despite in [None, Some(Trouble::Expired), Some(Trouble::Early), Some(Trouble::Unreadable)] {
+            let p = Pin { fingerprint: "12:34".into(), despite };
             b.pin_cert(&p);
             assert_eq!(b.pinned_cert(), Some(p));
         }
+        // 0.10.2 didn't write down what was accepted: ask once more.
+        b.cert = "nas.lan:21 AB:CD any-date".into();
+        assert_eq!(b.pinned_cert(), Some(Pin { fingerprint: "AB:CD".into(), despite: None }));
         b.host = "other.lan".into();
         assert_eq!(b.pinned_cert(), None);
     }
