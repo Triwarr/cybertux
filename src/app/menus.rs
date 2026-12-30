@@ -162,7 +162,7 @@ impl CyberTuxApp {
                     if ui.button("Leave the Datacenter").clicked() {
                         acts.push(Action::SetHall(false));
                     }
-                } else if ui.button("Welcome to the Future").on_hover_text("Your files in a live 3D datacenter. You can always come back.").clicked() {
+                } else if cfg!(feature = "datacenter") && ui.button("Welcome to the Future").on_hover_text("Your files in a live 3D datacenter. You can always come back.").clicked() {
                     acts.push(Action::SetHall(true));
                 }
                 ui.menu_button("Text Size", |ui| {

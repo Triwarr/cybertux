@@ -35,13 +35,16 @@ tries what `~/.ssh/config` says, then your agent and your usual keys, and asks f
 in the name of the bucket as the path to go straight there.
 
 The first time you connect with SFTP, CyberTux shows the server's fingerprint. Accept it only if you
-trust the server. If it's different another time, CyberTux warns you. If your organisation signs its
+trust the server. If it's different another time, CyberTux warns you and shows both: the server may have
+been reinstalled, but it can also be someone who is intercepting your connection. Ask the
+administrator, and only then tick the box and choose **Replace key and connect**. If your organisation signs its
 servers' keys, put its `@cert-authority` line in `~/.ssh/known_hosts` and there's nothing to accept.
 
 With FTPS and WebDAV, a server can have a certificate that no well-known authority vouches for, for
 example one it made itself. CyberTux shows its SHA-256 fingerprint once. Compare it with what the
 administrator says, and choose **Trust and connect**. From then on only that certificate is accepted.
-When it changes, you see both. In the bookmark you can make CyberTux forget it.
+When it changes, you see both. When it has expired, CyberTux tells you and asks whether you still want
+to use it. In the bookmark you can make CyberTux forget it.
 
 Passwords are only saved if you tick **Save in system keyring**. They go to the keyring of your
 system, never into a file.

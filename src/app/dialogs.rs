@@ -26,6 +26,30 @@ pub(super) fn buttons(ui: &mut egui::Ui, main: &str, fill: Option<Color32>, othe
     clicked
 }
 
+/// The bottom of a question where "yes" can be a mistake that costs a lot: Cancel is the button
+/// that stands out and that Enter presses, and the other one only works after ticking `sure`.
+pub(super) fn careful_buttons(ui: &mut egui::Ui, id: Id, sure: &str, main: &str) -> Option<usize> {
+    let mut ticked = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    if ui.checkbox(&mut ticked, sure).changed() {
+        ui.data_mut(|d| d.insert_temp(id, ticked));
+    }
+    ui.add_space(6.0);
+    ui.separator();
+    let mut clicked = None;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui.add(egui::Button::new(RichText::new("  Cancel  ").color(Color32::WHITE)).fill(accent_fill())).clicked() {
+            clicked = Some(1);
+        }
+        if ui.add_enabled(ticked, egui::Button::new(format!("  {main}  "))).on_disabled_hover_text("Tick the box first").clicked() {
+            clicked = Some(0);
+        }
+    });
+    if clicked.is_some() {
+        ui.data_mut(|d| d.remove::<bool>(id));
+    }
+    clicked
+}
+
 /// What the user answered: Some(true) for the main button.
 pub(super) fn answer(clicked: Option<usize>, yes: bool, no: bool) -> Option<bool> {
     match clicked {
@@ -215,28 +239,50 @@ impl CyberTuxApp {
     fn host_key_dialog(&mut self, ctx: &egui::Context) {
         let press = self.press(Dlg::HostKey);
         let Some((issue, _, _)) = &self.host_prompt else { return };
-        let changed = matches!(issue, HostKeyIssue::Changed { .. });
+        let before = match issue {
+            HostKeyIssue::Changed { before, .. } => Some(before.clone()),
+            HostKeyIssue::Unknown { .. } => None,
+        };
+        let sure = Id::unique(("host_sure", self.host_prompt.as_ref().map(|p| p.1.id)));
         let (host, port, key, fp) = match issue {
             HostKeyIssue::Unknown { host, port, key, fingerprint } | HostKeyIssue::Changed { host, port, key, fingerprint, .. } => (host.clone(), *port, key.clone(), fingerprint.clone()),
         };
         let mut clicked = None;
         modal(Id::unique("host_prompt")).show(ctx, |ui| {
             ui.set_width(460.0);
-            if changed {
-                ui.heading(RichText::new("Host key mismatch").color(error()));
-                ui.label(format!("The host key for {host} does not match the one saved before. Someone could be intercepting your connection, or the server was reinstalled."));
+            if let Some(before) = &before {
+                ui.heading(RichText::new("The host key has changed").color(error()));
+                ui.label(format!("{host} shows another key than before. Someone could be intercepting your connection to get your password and files. It can also be that the server was reinstalled. Ask its administrator if you aren't sure."));
+                ui.add_space(6.0);
+                if !before.is_empty() {
+                    ui.label(RichText::new("Until now").small().color(muted()));
+                    for b in before {
+                        ui.label(RichText::new(b).monospace());
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.label(RichText::new("The server shows now").small().color(muted()));
+                ui.label(RichText::new(&fp).monospace());
+                ui.add_space(4.0);
+                ui.label(RichText::new("After replacing it, CyberTux only accepts the new key, also when ~/.ssh/known_hosts still has the old one.").small().color(muted()));
+                ui.add_space(8.0);
+                clicked = careful_buttons(ui, sure, "I've checked that this is the server's new key", "Replace key and connect");
             } else {
                 ui.heading("Unknown fingerprint");
                 ui.label(format!("The authenticity of host {host} can't be established. Verify the fingerprint with the server administrator before continuing."));
+                ui.add_space(6.0);
+                ui.label(RichText::new(&fp).monospace());
+                ui.add_space(8.0);
+                ui.separator();
+                clicked = buttons(ui, "Allow", None, &["Cancel"]);
             }
-            ui.add_space(6.0);
-            ui.label(RichText::new(&fp).monospace());
-            ui.add_space(8.0);
-            ui.separator();
-            clicked = buttons(ui, if changed { "Replace key and connect" } else { "Allow" }, None, &["Cancel"]);
         });
-        // Enter doesn't answer this one: it has to be read first.
-        match answer(clicked, false, press.esc) {
+        let no = press.esc || press.enter && before.is_some();
+        if no {
+            ctx.data_mut(|d| d.remove::<bool>(sure));
+        }
+        // Enter never says yes to this one: it has to be read first.
+        match answer(clicked, false, no) {
             Some(true) => {
                 if let Some((_, bm, login)) = self.host_prompt.take() {
                     if let Err(e) = crate::known_hosts::trust(&host, port, &key) {

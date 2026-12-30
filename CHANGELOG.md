@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.10.2 (30 December 2026)
+
+Safer when something about a server is wrong:
+
+- **A changed host key or certificate**: Cancel is now the main button, and Enter presses it. To go on, you
+  first have to tick that you checked the new one. You see the old fingerprint next to the new one.
+- After you replace a host key, the old one is no longer accepted, also when `~/.ssh/known_hosts` still has it.
+- **A certificate you trusted that has expired** is no longer accepted silently. CyberTux tells since when, and
+  asks once whether you want to keep using it.
+- The first question about an unknown certificate also tells when it's out of date.
+- **New bookmarks don't save your password** unless you tick the box. Bookmarks you already have stay as they are.
+
+Also:
+
+- Building the package on CachyOS and Arch no longer fails when LTO is on in `makepkg.conf`.
+- The 3D datacenter is now an optional part of the program: `cargo build --release --no-default-features` builds
+  CyberTux without it. It's also tested by itself.
+- An FTPS error no longer mentions an option that doesn't exist anymore.
+
 ## 0.10.1 (24 December 2026)
 
 - **Signed updates.** From this version on, CyberTux only installs an update that's signed with the key

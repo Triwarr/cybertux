@@ -187,11 +187,18 @@ async fn log_in(bm: &crate::model::Bookmark, secret: Option<String>) -> Result<(
                 Some(i) if i.before.is_none() && !i.why.is_empty() => {
                     println!("certificate {} not trusted ({}) -> pinning it for the test", i.fingerprint, i.why);
                     let mut bm = bm.clone();
-                    bm.pin_cert(&"00:".repeat(32).trim_end_matches(':').to_string());
+                    bm.pin_cert(&crate::cert::Pin { fingerprint: "00:".repeat(32).trim_end_matches(':').to_string(), any_date: true });
                     let refused = Remote::connect(&bm, secret.clone(), None).await.err().and_then(|e| crate::cert::issue_of(&e));
                     ensure!(refused.is_some_and(|r| r.before.is_some() && r.fingerprint == i.fingerprint), "another pinned certificate wasn't refused");
                     println!("another pinned certificate is refused ok");
-                    bm.pin_cert(&i.fingerprint);
+                    if i.out_of_date {
+                        // The right one, but trusted when it was still valid.
+                        bm.pin_cert(&crate::cert::Pin { any_date: false, ..i.pin() });
+                        let refused = Remote::connect(&bm, secret.clone(), None).await.err().and_then(|e| crate::cert::issue_of(&e));
+                        ensure!(refused.is_some_and(|r| r.only_date()), "a pinned certificate that is out of date wasn't refused");
+                        println!("a pinned certificate that is out of date is refused ok");
+                    }
+                    bm.pin_cert(&i.pin());
                     Remote::connect(&bm, secret, None).await
                 }
                 _ => Err(e),

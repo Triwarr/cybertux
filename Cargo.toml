@@ -1,11 +1,16 @@
 [package]
 name = "cybertux"
-version = "0.10.1"
+version = "0.10.2"
 edition = "2021"
 description = "A native file transfer client for Linux, Windows and macOS: SFTP, FTP, WebDAV, S3 and more"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Triwarr/cybertux"
 authors = ["Triwarr"]
+
+[features]
+default = ["datacenter"]
+# "Welcome to the Future", the 3D view. Without it: cargo build --release --no-default-features
+datacenter = []
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "persistence", "system_fonts", "wayland", "x11"] }

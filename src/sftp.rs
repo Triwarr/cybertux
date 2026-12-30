@@ -21,7 +21,8 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub enum HostKeyIssue {
     Unknown { host: String, port: u16, fingerprint: String, key: PublicKey },
-    Changed { host: String, port: u16, fingerprint: String, key: PublicKey },
+    /// `before`: the fingerprints that were known.
+    Changed { host: String, port: u16, fingerprint: String, key: PublicKey, before: Vec<String> },
 }
 
 impl std::fmt::Display for HostKeyIssue {

@@ -111,7 +111,7 @@ impl CyberTuxApp {
                             self.pending_actions.push(Action::ToggleLocal);
                         }
                         let mut hall = s.hall;
-                        if ui.checkbox(&mut hall, "Welcome to the Future: your files in a live 3D datacenter").changed() {
+                        if cfg!(feature = "datacenter") && ui.checkbox(&mut hall, "Welcome to the Future: your files in a live 3D datacenter").changed() {
                             self.pending_actions.push(Action::SetHall(hall));
                         }
                         ui.horizontal(|ui| {

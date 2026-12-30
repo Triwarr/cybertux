@@ -30,6 +30,7 @@ mod terminal;
 mod transfer;
 mod unfinished_ui;
 mod update_ui;
+#[cfg_attr(not(feature = "datacenter"), path = "app/no_warehouse.rs")]
 mod warehouse;
 mod widgets;
 mod windows;

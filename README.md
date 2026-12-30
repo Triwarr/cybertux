@@ -150,7 +150,7 @@ CyberTux from a terminal with `CYBERTUX_DEBUG=1` to see what it does.
 **Connections and safety**
 - **Import** your sites from FileZilla, WinSCP and Cyberduck. Servers from `~/.ssh/config`, jump hosts included, work by their short name
 - Passwords are kept in the system keyring (KWallet / GNOME Keyring, Credential Manager, Keychain), never in plain text
-- **Knows who it's talking to**: SSH host keys, SSH certificate authorities, and self-signed TLS certificates by their fingerprint. You're warned when one changes
+- **Knows who it's talking to**: SSH host keys, SSH certificate authorities, and self-signed TLS certificates by their fingerprint. You're warned when one changes or has expired, and nothing goes on until you've confirmed it
 
 **Appearance**
 - Light and dark mode, and larger or smaller text
@@ -203,6 +203,8 @@ makepkg -si
 ```bash
 cargo run --release
 ```
+
+Don't want the 3D datacenter in it? Add `--no-default-features` to the `cargo` command.
 
 ### Debian / Ubuntu / Mint
 
@@ -324,6 +326,8 @@ that file already in place.
 
 ```bash
 cargo test --release                                          # the unit tests
+cargo test --release warehouse                                # only those of the 3D datacenter
+cargo test --release --no-default-features                    # everything without the datacenter
 
 # every file operation, against a live server:
 cybertux --selftest "sftp://user@host:22" 'password'

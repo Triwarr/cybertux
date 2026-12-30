@@ -1,5 +1,7 @@
 // No console window behind the app on Windows (release builds).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// Without the datacenter some of what it uses is left over.
+#![cfg_attr(not(feature = "datacenter"), allow(dead_code))]
 
 mod app;
 mod cert;

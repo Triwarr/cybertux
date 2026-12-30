@@ -117,8 +117,30 @@ fn all_lines() -> Vec<Line> {
     std::iter::once(own_file()).chain(ssh_files()).flat_map(read).collect()
 }
 
+/// What counts for this server. Once the user chose a key in CyberTux, only that one does: after
+/// replacing a key, the old one may still be in the files of `ssh`, and it's not to be trusted
+/// anymore. What's revoked, is revoked everywhere.
+fn about(own: Vec<Line>, ssh: Vec<Line>, name: &str) -> Vec<Line> {
+    let chosen = own.iter().any(|l| !l.revoked && !l.authority && matches(&l.hosts, name));
+    own.into_iter().chain(ssh.into_iter().filter(|l| !chosen || l.revoked)).collect()
+}
+
+fn lines_about(name: &str) -> Vec<Line> {
+    about(read(own_file()), ssh_files().into_iter().flat_map(read).collect(), name)
+}
+
 pub fn check(host: &str, port: u16, key: &PublicKey) -> Verdict {
-    judge(&all_lines(), &name(host, port), key)
+    let name = name(host, port);
+    judge(&lines_about(&name), &name, key)
+}
+
+/// The fingerprints of the keys this server had until now.
+pub fn before(host: &str, port: u16) -> Vec<String> {
+    let name = name(host, port);
+    let mut v: Vec<String> = lines_about(&name).iter().filter(|l| !l.revoked && !l.authority && matches(&l.hosts, &name)).filter_map(|l| l.key.as_ref()).map(|k| k.fingerprint(HashAlg::Sha256).to_string()).collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// The keys that may sign the key of this server (`@cert-authority`). As with `ssh`, a line for the
@@ -177,7 +199,7 @@ fn judge_certificate(lines: &[Line], host: &str, port: u16, cert: &Certificate, 
 /// Ask the server for a kind of key that we know first: it can have several.
 pub fn preferred(host: &str, port: u16, all: &[Algorithm]) -> Vec<Algorithm> {
     let name = name(host, port);
-    let known: Vec<String> = all_lines().into_iter().filter(|l| !l.revoked && !l.authority && matches(&l.hosts, &name)).map(|l| l.kind).collect();
+    let known: Vec<String> = lines_about(&name).into_iter().filter(|l| !l.revoked && !l.authority && matches(&l.hosts, &name)).map(|l| l.kind).collect();
     let is = |a: &Algorithm| known.iter().any(|k| *k == a.as_str() || (k == "ssh-rsa" && matches!(a, Algorithm::Rsa { .. })));
     let (mut first, rest): (Vec<_>, Vec<_>) = all.iter().cloned().partition(is);
     first.extend(rest);
@@ -237,6 +259,19 @@ mod tests {
         assert_eq!(v(&format!("h {A}\n@revoked * {B}"), "h", 22, A), Verdict::Known);
         // Another kind of key was known.
         assert_eq!(v("h ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=", "h", 22, A), Verdict::Changed);
+    }
+
+    #[test]
+    fn a_replaced_key_is_gone() {
+        let v = |own: &str, ssh: &str, k: &str| judge(&about(parse(own), parse(ssh), "h"), "h", &key(k));
+        // Only `ssh` knows it, or nobody.
+        assert_eq!(v("", &format!("h {A}"), A), Verdict::Known);
+        assert_eq!(v(&format!("other {B}"), &format!("h {A}"), B), Verdict::Changed);
+        // Replaced by B in CyberTux: A isn't good anymore, though `ssh` still has it.
+        assert_eq!(v(&format!("h {B}"), &format!("h {A}"), B), Verdict::Known);
+        assert_eq!(v(&format!("h {B}"), &format!("h {A}"), A), Verdict::Changed);
+        // But what `ssh` calls revoked, is.
+        assert_eq!(v(&format!("h {B}"), &format!("@revoked * {B}"), B), Verdict::Revoked);
     }
 
     #[test]

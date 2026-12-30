@@ -132,7 +132,7 @@ impl client::Handler for Handler {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         let (host, port) = (self.host.clone(), self.port);
         *self.issue.lock().unwrap() = Some(if changed {
-            HostKeyIssue::Changed { host, port, fingerprint, key }
+            HostKeyIssue::Changed { before: known_hosts::before(&host, port), host, port, fingerprint, key }
         } else {
             HostKeyIssue::Unknown { host, port, fingerprint, key }
         });

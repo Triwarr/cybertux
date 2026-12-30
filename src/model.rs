@@ -148,7 +148,7 @@ pub struct Bookmark {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bucket_id: String,
     /// FTPS and WebDAV: the certificate the user trusts, though no authority vouches for it:
-    /// "host:port SHA-256".
+    /// "host:port SHA-256", and "any-date" behind it when he also accepted that it's out of date.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert: String,
     /// Store the password / key passphrase in the system keyring.
@@ -196,7 +196,9 @@ impl Default for Bookmark {
             endpoint: String::new(),
             bucket_id: String::new(),
             cert: String::new(),
-            save_secret: true,
+            // Whoever wants it kept, ticks the box. (A bookmark in a file without this field is from
+            // before there was one: that one was kept.)
+            save_secret: false,
             timezone: String::new(),
             jump: String::new(),
             root: false,
@@ -211,15 +213,16 @@ impl Bookmark {
         format!("{}:{port}", self.host.trim().to_lowercase())
     }
 
-    /// The fingerprint of the certificate that was trusted for this server.
-    pub fn pinned_cert(&self) -> Option<String> {
-        let (place, print) = self.cert.split_once(' ')?;
+    /// The certificate that was trusted for this server.
+    pub fn pinned_cert(&self) -> Option<crate::cert::Pin> {
+        let mut parts = self.cert.split(' ');
         // Another server has its own.
-        (place == self.place()).then(|| print.to_string())
+        let print = parts.next().filter(|p| *p == self.place()).and_then(|_| parts.next())?;
+        Some(crate::cert::Pin { fingerprint: print.to_string(), any_date: parts.next() == Some("any-date") })
     }
 
-    pub fn pin_cert(&mut self, fingerprint: &str) {
-        self.cert = format!("{} {fingerprint}", self.place());
+    pub fn pin_cert(&mut self, pin: &crate::cert::Pin) {
+        self.cert = format!("{} {}{}", self.place(), pin.fingerprint, if pin.any_date { " any-date" } else { "" });
     }
 
     pub fn display_name(&self) -> String {

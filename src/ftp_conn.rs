@@ -342,7 +342,7 @@ async fn handshake(t: &Tls, s: impl Io + 'static) -> Result<Box<dyn Io>> {
             let m = e.to_string();
             Err(match tls {
                 Some(t @ (tokio_rustls::rustls::Error::InvalidCertificate(_) | tokio_rustls::rustls::Error::NoCertificatesPresented)) => {
-                    anyhow::Error::new(t).context(format!("The server's TLS certificate is not trusted ({m}). If you trust this server, enable “Accept untrusted certificates” under More Options."))
+                    anyhow::Error::new(t).context(format!("The server's TLS certificate can't be used ({m}). Its administrator has to repair that."))
                 }
                 Some(t) => anyhow::Error::new(t).context(format!("TLS negotiation failed: {m}")),
                 None => lost(format!("TLS negotiation failed: {m}")),

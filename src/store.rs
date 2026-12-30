@@ -346,7 +346,8 @@ pub fn load_settings() -> Settings {
 
 fn asking(s: Settings) -> Settings {
     let overwrite = if !s.asks && s.overwrite == OverwriteMode::Overwrite { OverwriteMode::Ask } else { s.overwrite };
-    Settings { overwrite, asks: true, ..s }
+    // Not every build has the datacenter.
+    Settings { overwrite, asks: true, hall: s.hall && cfg!(feature = "datacenter"), ..s }
 }
 
 pub fn read_settings() -> Option<Settings> {

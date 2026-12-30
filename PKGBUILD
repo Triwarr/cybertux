@@ -1,7 +1,7 @@
 # Build and install locally on Arch / CachyOS:
 #   makepkg -si
 pkgname=cybertux
-pkgver=0.10.1
+pkgver=0.10.2
 pkgrel=1
 pkgdesc="Native Linux file transfer client (SFTP, FTP/FTPS, WebDAV, S3, Azure, GCS, B2)"
 arch=('x86_64' 'aarch64')
@@ -10,6 +10,8 @@ license=('GPL-3.0-or-later')
 depends=('gtk3' 'dbus' 'libxkbcommon' 'libx11' 'libgl' 'xdg-utils')
 makedepends=('cargo' 'pkgconf')
 optdepends=('kwallet: save passwords on KDE' 'gnome-keyring: save passwords on GNOME')
+# makepkg's own LTO flags break the C code in ring; Cargo.toml already does LTO for the Rust code.
+options=('!lto')
 source=()
 
 build() {

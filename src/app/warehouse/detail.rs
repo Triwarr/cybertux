@@ -261,6 +261,7 @@ mod drawing {
     }
     fn all_steps(es: bool) {
         let Some(gl) = context(es) else {
+            assert!(std::env::var_os("CYBERTUX_NEED_GL").is_none(), "there is no OpenGL (ES: {es}) to test with");
             eprintln!("no context, skipped");
             return;
         };
